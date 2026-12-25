@@ -19,6 +19,11 @@ plotting:
   # Headless Matplotlib backend for WSL / Ubuntu servers without a GUI display
   backend: "Agg"
 
+telescope:
+  # Fallback focal length (mm) when FITS FOCALLEN is missing or invalid (e.g. 1.0 mm)
+  default_focal_length_mm: 4000.0
+  min_valid_focal_length_mm: 50.0
+
 fits:
   extensions:
     - ".fit"

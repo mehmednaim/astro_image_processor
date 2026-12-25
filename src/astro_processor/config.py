@@ -40,12 +40,21 @@ class AstrometryConfig:
 
 
 @dataclass(frozen=True)
+class TelescopeConfig:
+    """Default telescope optical parameters used as safe fallbacks."""
+
+    default_focal_length_mm: float
+    min_valid_focal_length_mm: float
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Top-level application configuration."""
 
     project_root: Path
     paths: PathsConfig
     astrometry: AstrometryConfig
+    telescope: TelescopeConfig
     plotting_backend: str
     fits_extensions: tuple[str, ...]
 
@@ -101,6 +110,7 @@ def load_config(
 
     paths_cfg: dict[str, Any] = raw_cfg.get("paths", {})
     astrometry_cfg: dict[str, Any] = raw_cfg.get("astrometry", {})
+    telescope_cfg: dict[str, Any] = raw_cfg.get("telescope", {})
     plotting_cfg: dict[str, Any] = raw_cfg.get("plotting", {})
     fits_cfg: dict[str, Any] = raw_cfg.get("fits", {})
 
@@ -131,6 +141,16 @@ def load_config(
         "solve_field_bin", "solve-field"
     )
 
+    default_focal_env = _read_env("ASTRO_DEFAULT_FOCAL_LENGTH_MM")
+    default_focal_length_mm = (
+        float(default_focal_env)
+        if default_focal_env is not None
+        else float(telescope_cfg.get("default_focal_length_mm", 4000.0))
+    )
+    min_valid_focal_length_mm = float(
+        telescope_cfg.get("min_valid_focal_length_mm", 50.0)
+    )
+
     plotting_backend = _read_env("MPLBACKEND") or plotting_cfg.get("backend", "Agg")
 
     extensions = tuple(
@@ -148,6 +168,10 @@ def load_config(
         astrometry=AstrometryConfig(
             index_dir=astrometry_index_dir,
             solve_field_bin=solve_field_bin,
+        ),
+        telescope=TelescopeConfig(
+            default_focal_length_mm=default_focal_length_mm,
+            min_valid_focal_length_mm=min_valid_focal_length_mm,
         ),
         plotting_backend=plotting_backend,
         fits_extensions=extensions,

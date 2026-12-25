@@ -14,6 +14,7 @@ def _clear_astro_env(monkeypatch) -> None:
         "ASTRO_PROCESSED_DIR",
         "ASTROMETRY_INDEX_DIR",
         "ASTROMETRY_SOLVE_FIELD_BIN",
+        "ASTRO_DEFAULT_FOCAL_LENGTH_MM",
         "MPLBACKEND",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -32,6 +33,8 @@ def test_default_config_uses_relative_project_paths(monkeypatch) -> None:
     assert cfg.paths.processed_dir == (root / "data" / "processed").resolve()
     assert cfg.astrometry.index_dir == (root / "data" / "astrometry_indexes").resolve()
     assert cfg.astrometry.solve_field_bin == "solve-field"
+    assert cfg.telescope.default_focal_length_mm == 4000.0
+    assert cfg.telescope.min_valid_focal_length_mm == 50.0
     assert cfg.plotting_backend == "Agg"
     assert ".fits" in cfg.fits_extensions
     assert ".fit" in cfg.fits_extensions

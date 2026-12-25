@@ -2,10 +2,13 @@
 
 Astronomik `.fit` / `.fits` görüntülerini Ubuntu (WSL ve veri merkezi sunucusu) ortamında `astropy`, `ccdproc`, `numpy`, `scipy`, `sep`, `photutils` ve yerel `astrometry.net` (`solve-field`) ile işlemek için tasarlanmış taşınabilir Python projesi.
 
+> Bu proje **Gemini** ve **Antigravity** yardımıyla geliştirilmektedir.
+
 ## Proje Yapısı
 
 ```text
 astro_image_processor/
+├── LICENSE                     # MIT Lisansı
 ├── config.yaml                 # Varsayılan proje, astrometry ve grafik ayarları
 ├── .env.example                # Sunucuya özel yol ayarları için şablon
 ├── .gitignore                  # Büyük FITS/index dosyaları, .venv ve .env Git dışı bırakılır
@@ -18,9 +21,11 @@ astro_image_processor/
 ├── src/
 │   └── astro_processor/
 │       ├── __init__.py
-│       └── config.py           # config.yaml + .env okuyucu (sabit yol yok)
+│       ├── config.py           # config.yaml + .env okuyucu (sabit yol yok)
+│       └── fits_io.py          # FITS okuma, header özeti ve takip ipucu modülü
 └── tests/
-    └── test_config.py          # Yapılandırma testleri
+    ├── test_config.py          # Yapılandırma testleri
+    └── test_fits_io.py         # FITS okuma ve header testleri
 ```
 
 ## Kurulum (Ubuntu / WSL)
@@ -49,3 +54,7 @@ cp .env.example .env
 source .venv/bin/activate
 pytest
 ```
+
+## Lisans
+
+Bu proje **MIT Lisansı** ile lisanslanmıştır. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakabilirsiniz.
