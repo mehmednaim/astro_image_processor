@@ -1,0 +1,56 @@
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment variables (machine-specific paths and secrets)
+.env
+.env.*
+!.env.example
+
+# Astronomical FITS image files (large binary data)
+*.fit
+*.fits
+*.fts
+*.FIT
+*.FITS
+*.FTS
+*.fit.gz
+*.fits.gz
+*.fts.gz
+*.fit.fz
+*.fits.fz
+*.fts.fz
+
+# Keep data directory structure via .gitkeep, ignore data contents
+data/raw/*
+!data/raw/.gitkeep
+data/calibrated/*
+!data/calibrated/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/astrometry_indexes/
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Jupyter & logs
+.ipynb_checkpoints/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

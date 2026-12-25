@@ -1,0 +1,71 @@
+"""Tests for portable configuration loading."""
+
+from pathlib import Path
+
+from astro_processor.config import get_project_root, load_config
+
+
+def _clear_astro_env(monkeypatch) -> None:
+    for var in (
+        "ASTRO_CONFIG_PATH",
+        "ASTRO_DATA_DIR",
+        "ASTRO_RAW_DIR",
+        "ASTRO_CALIBRATED_DIR",
+        "ASTRO_PROCESSED_DIR",
+        "ASTROMETRY_INDEX_DIR",
+        "ASTROMETRY_SOLVE_FIELD_BIN",
+        "MPLBACKEND",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_default_config_uses_relative_project_paths(monkeypatch) -> None:
+    _clear_astro_env(monkeypatch)
+
+    cfg = load_config(env_path=Path("/nonexistent/.env"))
+    root = get_project_root()
+
+    assert cfg.project_root == root
+    assert cfg.paths.data_dir == (root / "data").resolve()
+    assert cfg.paths.raw_dir == (root / "data" / "raw").resolve()
+    assert cfg.paths.calibrated_dir == (root / "data" / "calibrated").resolve()
+    assert cfg.paths.processed_dir == (root / "data" / "processed").resolve()
+    assert cfg.astrometry.index_dir == (root / "data" / "astrometry_indexes").resolve()
+    assert cfg.astrometry.solve_field_bin == "solve-field"
+    assert cfg.plotting_backend == "Agg"
+    assert ".fits" in cfg.fits_extensions
+    assert ".fit" in cfg.fits_extensions
+
+
+def test_env_data_dir_redirects_all_subdirectories(monkeypatch, tmp_path: Path) -> None:
+    _clear_astro_env(monkeypatch)
+    server_data = tmp_path / "server_storage"
+    monkeypatch.setenv("ASTRO_DATA_DIR", str(server_data))
+
+    cfg = load_config(env_path=tmp_path / "missing.env")
+
+    assert cfg.paths.data_dir == server_data.resolve()
+    assert cfg.paths.raw_dir == (server_data / "raw").resolve()
+    assert cfg.paths.calibrated_dir == (server_data / "calibrated").resolve()
+    assert cfg.paths.processed_dir == (server_data / "processed").resolve()
+
+
+def test_individual_subdir_and_astrometry_overrides(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _clear_astro_env(monkeypatch)
+    server_data = tmp_path / "server_storage"
+    custom_raw = tmp_path / "fast_nvme_raw"
+    astrometry_indexes = tmp_path / "astrometry_indexes"
+
+    monkeypatch.setenv("ASTRO_DATA_DIR", str(server_data))
+    monkeypatch.setenv("ASTRO_RAW_DIR", str(custom_raw))
+    monkeypatch.setenv("ASTROMETRY_INDEX_DIR", str(astrometry_indexes))
+    monkeypatch.setenv("ASTROMETRY_SOLVE_FIELD_BIN", "/usr/bin/solve-field")
+
+    cfg = load_config(env_path=tmp_path / "missing.env")
+
+    assert cfg.paths.raw_dir == custom_raw.resolve()
+    assert cfg.paths.processed_dir == (server_data / "processed").resolve()
+    assert cfg.astrometry.index_dir == astrometry_indexes.resolve()
+    assert cfg.astrometry.solve_field_bin == "/usr/bin/solve-field"

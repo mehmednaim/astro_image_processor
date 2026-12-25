@@ -1,0 +1,28 @@
+# Astro Image Processor Configuration
+# Relative paths are automatically resolved from the project root directory.
+# To move this project to another server (e.g. data center Ubuntu), set
+# ASTRO_DATA_DIR and ASTROMETRY_INDEX_DIR in your local .env file.
+
+paths:
+  data_dir: "data"
+  raw_subdir: "raw"
+  calibrated_subdir: "calibrated"
+  processed_subdir: "processed"
+
+astrometry:
+  # Local astrometry.net index directory (override with ASTROMETRY_INDEX_DIR in .env)
+  # Example on Ubuntu server: /usr/share/astrometry
+  index_dir: "data/astrometry_indexes"
+  solve_field_bin: "solve-field"
+
+plotting:
+  # Headless Matplotlib backend for WSL / Ubuntu servers without a GUI display
+  backend: "Agg"
+
+fits:
+  extensions:
+    - ".fit"
+    - ".fits"
+    - ".fts"
+    - ".fits.gz"
+    - ".fit.fz"
