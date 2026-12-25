@@ -23,6 +23,7 @@ class PathsConfig:
     processed_dir: Path
     detections_dir: Path
     previews_dir: Path
+    wcs_dir: Path
 
     def ensure_directories(self) -> None:
         """Create configured data directories if they do not exist."""
@@ -35,6 +36,7 @@ class PathsConfig:
             self.processed_dir,
             self.detections_dir,
             self.previews_dir,
+            self.wcs_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -44,7 +46,16 @@ class AstrometryConfig:
     """Configuration for local offline WCS solving via astrometry.net (solve-field)."""
 
     index_dir: Path
-    solve_field_bin: str
+    solve_field_bin: str = "solve-field"
+    search_radius_deg: float = 2.0
+    scale_tolerance_pct: float = 15.0
+    tweak_order: int = 2
+    timeout_s: float = 60.0
+    min_stars_for_xyls: int = 6
+    max_stars_for_xyls: int = 120
+    downsample: int = 2
+    save_wcs_header: bool = False
+    save_wcs_fits: bool = False
 
 
 @dataclass(frozen=True)
@@ -193,6 +204,7 @@ def load_config(
     previews_dir = _resolve_path(
         paths_cfg.get("previews_subdir", "previews"), processed_dir
     )
+    wcs_dir = _resolve_path(paths_cfg.get("wcs_subdir", "wcs"), processed_dir)
 
     astrometry_index_value = _read_env("ASTROMETRY_INDEX_DIR") or astrometry_cfg.get(
         "index_dir", "data/astrometry_indexes"
@@ -200,6 +212,19 @@ def load_config(
     astrometry_index_dir = _resolve_path(astrometry_index_value, project_root)
     solve_field_bin = _read_env("ASTROMETRY_SOLVE_FIELD_BIN") or astrometry_cfg.get(
         "solve_field_bin", "solve-field"
+    )
+    astrometry = AstrometryConfig(
+        index_dir=astrometry_index_dir,
+        solve_field_bin=solve_field_bin,
+        search_radius_deg=float(astrometry_cfg.get("search_radius_deg", 2.0)),
+        scale_tolerance_pct=float(astrometry_cfg.get("scale_tolerance_pct", 15.0)),
+        tweak_order=int(astrometry_cfg.get("tweak_order", 2)),
+        timeout_s=float(astrometry_cfg.get("timeout_s", 60.0)),
+        min_stars_for_xyls=int(astrometry_cfg.get("min_stars_for_xyls", 6)),
+        max_stars_for_xyls=int(astrometry_cfg.get("max_stars_for_xyls", 120)),
+        downsample=int(astrometry_cfg.get("downsample", 2)),
+        save_wcs_header=bool(astrometry_cfg.get("save_wcs_header", False)),
+        save_wcs_fits=bool(astrometry_cfg.get("save_wcs_fits", False)),
     )
 
     default_focal_env = _read_env("ASTRO_DEFAULT_FOCAL_LENGTH_MM")
@@ -278,11 +303,9 @@ def load_config(
             processed_dir=processed_dir,
             detections_dir=detections_dir,
             previews_dir=previews_dir,
+            wcs_dir=wcs_dir,
         ),
-        astrometry=AstrometryConfig(
-            index_dir=astrometry_index_dir,
-            solve_field_bin=solve_field_bin,
-        ),
+        astrometry=astrometry,
         telescope=TelescopeConfig(
             default_focal_length_mm=default_focal_length_mm,
             min_valid_focal_length_mm=min_valid_focal_length_mm,

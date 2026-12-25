@@ -12,12 +12,29 @@ paths:
   processed_subdir: "processed"
   detections_subdir: "detections"
   previews_subdir: "previews"
+  wcs_subdir: "wcs"
 
 astrometry:
   # Local astrometry.net index directory (override with ASTROMETRY_INDEX_DIR in .env)
   # Example on Ubuntu server: /usr/share/astrometry
   index_dir: "data/astrometry_indexes"
   solve_field_bin: "solve-field"
+  # Cone search radius (deg) around header OBJCTRA/OBJCTDEC for fast local solving
+  search_radius_deg: 2.0
+  # Pixel-scale search window (+/- %) around estimated_pixel_scale_arcsec
+  scale_tolerance_pct: 15.0
+  # SIP distortion polynomial order (0 disables tweak)
+  tweak_order: 2
+  # Subprocess timeout (seconds) per frame
+  timeout_s: 60.0
+  # Minimum stars in detections to prefer fast NT/TO-friendly XYLS table mode
+  min_stars_for_xyls: 6
+  max_stars_for_xyls: 120
+  # Downsample factor for direct FITS image fallback mode
+  downsample: 2
+  # Optional saving of solved .wcs header or WCS-annotated _wcs.fit
+  save_wcs_header: false
+  save_wcs_fits: false
 
 plotting:
   # Headless Matplotlib backend for WSL / Ubuntu servers without a GUI display

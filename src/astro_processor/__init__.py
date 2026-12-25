@@ -43,6 +43,16 @@ from astro_processor.fits_io import (
     scan_fits_directory,
 )
 from astro_processor.preview import save_detection_preview
+from astro_processor.wcs_solver import (
+    WcsSolveResult,
+    apply_wcs_to_detections,
+    build_solve_field_command,
+    extract_wcs_metrics,
+    merge_wcs_into_header,
+    solve_and_enrich_detections,
+    solve_wcs,
+    write_stars_xyls,
+)
 
 __all__ = [
     "AppConfig",
@@ -60,14 +70,18 @@ __all__ = [
     "TelescopeConfig",
     "TrackingHint",
     "TrackingMode",
+    "WcsSolveResult",
+    "apply_wcs_to_detections",
     "build_master_bias",
     "build_master_dark",
     "build_master_flat",
+    "build_solve_field_command",
     "calibrate_fits_file",
     "calibrate_fits_image",
     "classify_calibration_frame",
     "detect_fits_file",
     "detect_sources",
+    "extract_wcs_metrics",
     "format_metadata_summary",
     "format_metadata_table",
     "get_project_root",
@@ -75,10 +89,14 @@ __all__ = [
     "infer_tracking_hint",
     "load_config",
     "load_fits_image",
+    "merge_wcs_into_header",
     "read_fits_metadata",
     "save_detection_preview",
     "save_detections_csv",
     "save_detections_json",
     "scan_fits_directory",
+    "solve_and_enrich_detections",
+    "solve_wcs",
+    "write_stars_xyls",
 ]
 __version__ = "0.1.0"

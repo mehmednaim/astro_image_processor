@@ -36,8 +36,13 @@ def test_default_config_uses_relative_project_paths(monkeypatch) -> None:
     assert cfg.paths.processed_dir == (root / "data" / "processed").resolve()
     assert cfg.paths.detections_dir == (root / "data" / "processed" / "detections").resolve()
     assert cfg.paths.previews_dir == (root / "data" / "processed" / "previews").resolve()
+    assert cfg.paths.wcs_dir == (root / "data" / "processed" / "wcs").resolve()
     assert cfg.astrometry.index_dir == (root / "data" / "astrometry_indexes").resolve()
     assert cfg.astrometry.solve_field_bin == "solve-field"
+    assert cfg.astrometry.search_radius_deg == 2.0
+    assert cfg.astrometry.scale_tolerance_pct == 15.0
+    assert cfg.astrometry.tweak_order == 2
+    assert cfg.astrometry.min_stars_for_xyls == 6
     assert cfg.telescope.default_focal_length_mm == 4000.0
     assert cfg.telescope.min_valid_focal_length_mm == 50.0
     assert cfg.calibration.enabled is True
@@ -66,6 +71,7 @@ def test_env_data_dir_redirects_all_subdirectories(monkeypatch, tmp_path: Path) 
     assert cfg.paths.processed_dir == (server_data / "processed").resolve()
     assert cfg.paths.detections_dir == (server_data / "processed" / "detections").resolve()
     assert cfg.paths.previews_dir == (server_data / "processed" / "previews").resolve()
+    assert cfg.paths.wcs_dir == (server_data / "processed" / "wcs").resolve()
 
 
 def test_individual_subdir_and_astrometry_overrides(
