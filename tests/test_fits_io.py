@@ -82,6 +82,8 @@ def test_read_binned_old_sensor_and_filename_nt_hint(tmp_path: Path) -> None:
     assert meta.estimated_pixel_scale_arcsec == pytest.approx(1.3923, abs=1e-3)
     assert meta.ra_deg == pytest.approx(266.1042, abs=1e-3)
     assert meta.dec_deg == pytest.approx(-6.2083, abs=1e-3)
+    assert meta.jd is not None
+    assert meta.jd_mid == pytest.approx(meta.jd + (5.0 / 2.0) / 86400.0, abs=1e-9)
     assert meta.has_wcs is False
 
     # Operational default is always AUTO; filename provides an advisory hint only

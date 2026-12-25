@@ -17,15 +17,18 @@ astro_image_processor/
 ├── data/
 │   ├── raw/                    # Ham astronomik FITS görüntüleri
 │   ├── calibrated/             # Bias/Dark/Flat kalibrasyonlu görüntüler
-│   └── processed/              # Son işlenmiş çıktılar
+│   └── processed/              # Son işlenmiş çıktılar (detections/ ve previews/)
 ├── src/
 │   └── astro_processor/
 │       ├── __init__.py
 │       ├── config.py           # config.yaml + .env okuyucu (sabit yol yok)
-│       └── fits_io.py          # FITS okuma, header özeti ve takip ipucu modülü
+│       ├── fits_io.py          # FITS okuma, header özeti, jd_mid ve takip ipucu
+│       ├── detector.py         # SEP arka plan, kaynak tespiti, AUTO mod ve CSV/JSON çıktı
+│       └── preview.py          # Matplotlib (Agg) başsız PNG önizleme üretici
 └── tests/
     ├── test_config.py          # Yapılandırma testleri
-    └── test_fits_io.py         # FITS okuma ve header testleri
+    ├── test_fits_io.py         # FITS okuma ve header testleri
+    └── test_detector.py        # Tespit, AUTO takip ve önizleme testleri
 ```
 
 ## Kurulum (Ubuntu / WSL)

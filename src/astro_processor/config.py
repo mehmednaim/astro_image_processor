@@ -19,6 +19,8 @@ class PathsConfig:
     raw_dir: Path
     calibrated_dir: Path
     processed_dir: Path
+    detections_dir: Path
+    previews_dir: Path
 
     def ensure_directories(self) -> None:
         """Create configured data directories if they do not exist."""
@@ -27,6 +29,8 @@ class PathsConfig:
             self.raw_dir,
             self.calibrated_dir,
             self.processed_dir,
+            self.detections_dir,
+            self.previews_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -48,6 +52,24 @@ class TelescopeConfig:
 
 
 @dataclass(frozen=True)
+class DetectionConfig:
+    """Parameters governing SEP background subtraction, extraction, and AUTO mode detection."""
+
+    bkg_box_size: int = 64
+    bkg_filter_size: int = 3
+    thresh_sigma: float = 3.5
+    deblend_cont: float = 1.0
+    min_area_small_sensor: int = 12
+    min_area_large_sensor: int = 25
+    min_minor_axis_small_sensor: float = 0.85
+    min_minor_axis_large_sensor: float = 1.2
+    min_snr_for_tracking: float = 5.0
+    elongation_threshold: float = 2.0
+    nt_min_streak_fraction: float = 0.35
+    min_sources_for_auto: int = 3
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Top-level application configuration."""
 
@@ -55,6 +77,7 @@ class AppConfig:
     paths: PathsConfig
     astrometry: AstrometryConfig
     telescope: TelescopeConfig
+    detection: DetectionConfig
     plotting_backend: str
     fits_extensions: tuple[str, ...]
 
@@ -111,6 +134,7 @@ def load_config(
     paths_cfg: dict[str, Any] = raw_cfg.get("paths", {})
     astrometry_cfg: dict[str, Any] = raw_cfg.get("astrometry", {})
     telescope_cfg: dict[str, Any] = raw_cfg.get("telescope", {})
+    detection_cfg: dict[str, Any] = raw_cfg.get("detection", {})
     plotting_cfg: dict[str, Any] = raw_cfg.get("plotting", {})
     fits_cfg: dict[str, Any] = raw_cfg.get("fits", {})
 
@@ -132,6 +156,12 @@ def load_config(
         if (env_proc := _read_env("ASTRO_PROCESSED_DIR"))
         else _resolve_path(paths_cfg.get("processed_subdir", "processed"), data_dir)
     )
+    detections_dir = _resolve_path(
+        paths_cfg.get("detections_subdir", "detections"), processed_dir
+    )
+    previews_dir = _resolve_path(
+        paths_cfg.get("previews_subdir", "previews"), processed_dir
+    )
 
     astrometry_index_value = _read_env("ASTROMETRY_INDEX_DIR") or astrometry_cfg.get(
         "index_dir", "data/astrometry_indexes"
@@ -151,6 +181,25 @@ def load_config(
         telescope_cfg.get("min_valid_focal_length_mm", 50.0)
     )
 
+    detection = DetectionConfig(
+        bkg_box_size=int(detection_cfg.get("bkg_box_size", 64)),
+        bkg_filter_size=int(detection_cfg.get("bkg_filter_size", 3)),
+        thresh_sigma=float(detection_cfg.get("thresh_sigma", 3.5)),
+        deblend_cont=float(detection_cfg.get("deblend_cont", 1.0)),
+        min_area_small_sensor=int(detection_cfg.get("min_area_small_sensor", 12)),
+        min_area_large_sensor=int(detection_cfg.get("min_area_large_sensor", 25)),
+        min_minor_axis_small_sensor=float(
+            detection_cfg.get("min_minor_axis_small_sensor", 0.85)
+        ),
+        min_minor_axis_large_sensor=float(
+            detection_cfg.get("min_minor_axis_large_sensor", 1.2)
+        ),
+        min_snr_for_tracking=float(detection_cfg.get("min_snr_for_tracking", 5.0)),
+        elongation_threshold=float(detection_cfg.get("elongation_threshold", 2.0)),
+        nt_min_streak_fraction=float(detection_cfg.get("nt_min_streak_fraction", 0.35)),
+        min_sources_for_auto=int(detection_cfg.get("min_sources_for_auto", 3)),
+    )
+
     plotting_backend = _read_env("MPLBACKEND") or plotting_cfg.get("backend", "Agg")
 
     extensions = tuple(
@@ -164,6 +213,8 @@ def load_config(
             raw_dir=raw_dir,
             calibrated_dir=calibrated_dir,
             processed_dir=processed_dir,
+            detections_dir=detections_dir,
+            previews_dir=previews_dir,
         ),
         astrometry=AstrometryConfig(
             index_dir=astrometry_index_dir,
@@ -173,6 +224,7 @@ def load_config(
             default_focal_length_mm=default_focal_length_mm,
             min_valid_focal_length_mm=min_valid_focal_length_mm,
         ),
+        detection=detection,
         plotting_backend=plotting_backend,
         fits_extensions=extensions,
     )

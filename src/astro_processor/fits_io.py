@@ -13,6 +13,7 @@ import astropy.units as u
 import numpy as np
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
+from astropy.time import Time
 
 DEFAULT_FITS_EXTENSIONS: tuple[str, ...] = (
     ".fit",
@@ -71,6 +72,7 @@ class FitsMetadata:
     bitpix: int | None
     date_obs: str | None
     jd: float | None
+    jd_mid: float | None
     exptime_s: float | None
     instrument: str | None
     telescope: str | None
@@ -240,6 +242,38 @@ def find_image_hdu_index(hdul: fits.HDUList) -> int:
     raise ValueError("No 2D image HDU found in FITS file.")
 
 
+def _compute_jd_and_mid(
+    header: fits.Header,
+    date_obs: str | None,
+    exptime_s: float | None,
+) -> tuple[float | None, float | None]:
+    """Compute exposure-start JD and mid-exposure JD (jd_mid).
+
+    NOTE: This assumes FITS DATE-OBS and JD record the exposure START time
+    (standard MaxIm DL / SBFITSEXT convention observed in our telescope files),
+    so ``jd_mid = jd + (exptime_s / 2) / 86400.0``. If future cameras log
+    exposure midpoint or end time, this reference convention can be made
+    configurable via ``config.yaml``.
+    """
+    jd = _to_float(_first_present(header, ("JD",)))
+    if jd is None:
+        mjd = _to_float(_first_present(header, ("MJD-OBS",)))
+        if mjd is not None:
+            jd = mjd + 2400000.5
+    if jd is None and date_obs is not None:
+        try:
+            jd = float(Time(date_obs, scale="utc").jd)
+        except Exception:
+            jd = None
+
+    jd_mid: float | None = None
+    if jd is not None and exptime_s is not None and exptime_s >= 0:
+        jd_mid = jd + (exptime_s / 2.0) / 86400.0
+    elif jd is not None:
+        jd_mid = jd
+    return jd, jd_mid
+
+
 def _extract_metadata(
     path: Path,
     header: fits.Header,
@@ -276,6 +310,10 @@ def _extract_metadata(
     dec_raw = _first_present(header, ("OBJCTDEC", "DEC"))
     ra_str, dec_str, ra_deg, dec_deg = _parse_coordinates(ra_raw, dec_raw)
 
+    date_obs = _to_str(_first_present(header, ("DATE-OBS", "DATE")))
+    exptime_s = _to_float(_first_present(header, ("EXPTIME", "EXPOSURE")))
+    jd, jd_mid = _compute_jd_and_mid(header, date_obs, exptime_s)
+
     tracking_hint = infer_tracking_hint(path, header)
 
     return FitsMetadata(
@@ -290,9 +328,10 @@ def _extract_metadata(
         sensor_height=height * y_binning,
         pixel_size_um=pixel_size_um,
         bitpix=bitpix,
-        date_obs=_to_str(_first_present(header, ("DATE-OBS", "DATE"))),
-        jd=_to_float(_first_present(header, ("JD", "MJD-OBS"))),
-        exptime_s=_to_float(_first_present(header, ("EXPTIME", "EXPOSURE"))),
+        date_obs=date_obs,
+        jd=jd,
+        jd_mid=jd_mid,
+        exptime_s=exptime_s,
         instrument=_to_str(_first_present(header, ("INSTRUME", "CAMERA"))),
         telescope=_to_str(_first_present(header, ("TELESCOP",))),
         observer=_to_str(_first_present(header, ("OBSERVER",))),

@@ -8,6 +8,8 @@ paths:
   raw_subdir: "raw"
   calibrated_subdir: "calibrated"
   processed_subdir: "processed"
+  detections_subdir: "detections"
+  previews_subdir: "previews"
 
 astrometry:
   # Local astrometry.net index directory (override with ASTROMETRY_INDEX_DIR in .env)
@@ -23,6 +25,28 @@ telescope:
   # Fallback focal length (mm) when FITS FOCALLEN is missing or invalid (e.g. 1.0 mm)
   default_focal_length_mm: 4000.0
   min_valid_focal_length_mm: 50.0
+
+detection:
+  # 2D background mesh and median filter size (pixels)
+  bkg_box_size: 64
+  bkg_filter_size: 3
+  # SEP detection threshold in units of background RMS
+  thresh_sigma: 3.5
+  # Keep star streaks intact instead of splitting along brightness ripples
+  deblend_cont: 1.0
+  # Sensor-scale-aware hot-pixel rejection (small: <=1024px, large: >=2048px)
+  min_area_small_sensor: 12
+  min_area_large_sensor: 25
+  min_minor_axis_small_sensor: 0.85
+  min_minor_axis_large_sensor: 1.2
+  # Minimum peak SNR for sources participating in AUTO tracking-mode voting
+  min_snr_for_tracking: 5.0
+  # Elongation (a / b) cutoff separating point sources from streaks
+  elongation_threshold: 2.0
+  # Minimum fraction of elongated real sources to classify a frame as NT (No Tracking)
+  nt_min_streak_fraction: 0.35
+  # Minimum real sources needed for a confident AUTO tracking-mode decision
+  min_sources_for_auto: 3
 
 fits:
   extensions:
