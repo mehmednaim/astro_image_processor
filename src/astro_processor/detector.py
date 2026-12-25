@@ -110,6 +110,8 @@ class FrameDetectionResult:
     """Complete detection and AUTO tracking-mode analysis result for one FITS frame."""
 
     metadata: FitsMetadata
+    is_calibrated: bool
+    thresh_sigma_used: float
     background_median: float
     background_rms: float
     raw_source_count: int
@@ -144,6 +146,8 @@ class FrameDetectionResult:
             "image_shape": [meta.height, meta.width],
             "sensor_shape": [meta.sensor_height, meta.sensor_width],
             "pixel_scale_arcsec": meta.estimated_pixel_scale_arcsec,
+            "is_calibrated": self.is_calibrated,
+            "thresh_sigma_used": round(self.thresh_sigma_used, 4),
             "background_median": round(self.background_median, 4),
             "background_rms": round(self.background_rms, 4),
             "raw_source_count": self.raw_source_count,
@@ -277,14 +281,36 @@ def _semantic_class(shape_class: str, detected_mode: TrackingMode | None) -> str
     return "unknown"
 
 
+def _is_calibrated_header(header: Any) -> bool:
+    """Return True if the FITS header records a non-empty, active CALSTAT value."""
+    if header is None or "CALSTAT" not in header:
+        return False
+    val = str(header["CALSTAT"]).strip().upper()
+    return bool(val) and val != "NONE"
+
+
 def detect_sources(
     fits_image: FitsImage,
     config: DetectionConfig | None = None,
     *,
+    thresh_sigma: float | None = None,
     emit_warnings: bool = True,
 ) -> FrameDetectionResult:
-    """Run SEP background subtraction, source extraction, and AUTO tracking verification."""
+    """Run SEP background subtraction, source extraction, and AUTO tracking verification.
+
+    Automatically chooses ``config.calibrated_thresh_sigma`` (default 2.0) when the
+    FITS header has an active ``CALSTAT`` keyword, or ``config.raw_thresh_sigma``
+    (default 3.5) for raw uncalibrated frames. Pass ``thresh_sigma`` to override
+    temporarily for a single call.
+    """
     cfg = config or DetectionConfig()
+    is_calibrated = _is_calibrated_header(fits_image.header)
+    effective_thresh = (
+        float(thresh_sigma)
+        if thresh_sigma is not None
+        else (cfg.calibrated_thresh_sigma if is_calibrated else cfg.raw_thresh_sigma)
+    )
+
     data = _ensure_sep_array(fits_image.data)
     height, width = data.shape[:2]
 
@@ -316,7 +342,7 @@ def detect_sources(
     err_arg: Any = err_map if bkg_rms > 0 else 1.0
     raw_objs = sep.extract(
         sub,
-        thresh=cfg.thresh_sigma,
+        thresh=effective_thresh,
         err=err_arg,
         minarea=minarea,
         deblend_cont=cfg.deblend_cont,
@@ -441,6 +467,8 @@ def detect_sources(
 
     return FrameDetectionResult(
         metadata=meta,
+        is_calibrated=is_calibrated,
+        thresh_sigma_used=effective_thresh,
         background_median=bkg_median,
         background_rms=bkg_rms,
         raw_source_count=raw_count,
@@ -487,6 +515,7 @@ def detect_fits_file(
     path: str | Path,
     *,
     app_config: AppConfig | None = None,
+    thresh_sigma: float | None = None,
     save_csv: bool = False,
     save_json: bool = False,
     output_dir: str | Path | None = None,
@@ -503,7 +532,12 @@ def detect_fits_file(
         default_focal_length_mm=default_focal,
         min_valid_focal_length_mm=min_focal,
     )
-    result = detect_sources(fits_image, config=det_cfg, emit_warnings=emit_warnings)
+    result = detect_sources(
+        fits_image,
+        config=det_cfg,
+        thresh_sigma=thresh_sigma,
+        emit_warnings=emit_warnings,
+    )
 
     if save_csv or save_json:
         target_dir = (

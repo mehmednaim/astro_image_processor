@@ -222,3 +222,30 @@ def test_csv_json_export_and_headless_preview_png(tmp_path: Path) -> None:
     # Also test direct CSV/JSON helper return paths
     assert save_detections_csv(result, tmp_path / "custom.csv").is_file()
     assert save_detections_json(result, tmp_path / "custom.json").is_file()
+
+
+def test_calibrated_vs_raw_thresh_selection_and_override(tmp_path: Path) -> None:
+    img = _make_background((256, 256), seed=5)
+    for cx, cy in [(60, 50), (175, 65), (75, 140), (185, 195)]:
+        _add_horizontal_streak(img, cx, cy, length=24.0, amp=600.0)
+    _add_gaussian_point(img, 128.0, 120.0, amp=1200.0, sigma=1.8)
+
+    raw_path = _write_synthetic_frame(tmp_path / "raw_frame.fit", img)
+    cal_path = _write_synthetic_frame(
+        tmp_path / "cal_frame.fit", img, header_cards={"CALSTAT": "BDF"}
+    )
+
+    raw_res = detect_sources(load_fits_image(raw_path), config=DetectionConfig())
+    cal_res = detect_sources(load_fits_image(cal_path), config=DetectionConfig())
+    override_res = detect_sources(
+        load_fits_image(cal_path), config=DetectionConfig(), thresh_sigma=4.2
+    )
+
+    assert raw_res.is_calibrated is False
+    assert raw_res.thresh_sigma_used == pytest.approx(3.5)
+    assert cal_res.is_calibrated is True
+    assert cal_res.thresh_sigma_used == pytest.approx(2.0)
+    assert override_res.is_calibrated is True
+    assert override_res.thresh_sigma_used == pytest.approx(4.2)
+    assert override_res.to_dict()["thresh_sigma_used"] == pytest.approx(4.2)
+

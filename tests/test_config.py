@@ -10,6 +10,7 @@ def _clear_astro_env(monkeypatch) -> None:
         "ASTRO_CONFIG_PATH",
         "ASTRO_DATA_DIR",
         "ASTRO_RAW_DIR",
+        "ASTRO_CALIBRATION_DIR",
         "ASTRO_CALIBRATED_DIR",
         "ASTRO_PROCESSED_DIR",
         "ASTROMETRY_INDEX_DIR",
@@ -29,7 +30,9 @@ def test_default_config_uses_relative_project_paths(monkeypatch) -> None:
     assert cfg.project_root == root
     assert cfg.paths.data_dir == (root / "data").resolve()
     assert cfg.paths.raw_dir == (root / "data" / "raw").resolve()
+    assert cfg.paths.calibration_dir == (root / "data" / "calibration").resolve()
     assert cfg.paths.calibrated_dir == (root / "data" / "calibrated").resolve()
+    assert cfg.paths.masters_dir == (root / "data" / "calibrated" / "masters").resolve()
     assert cfg.paths.processed_dir == (root / "data" / "processed").resolve()
     assert cfg.paths.detections_dir == (root / "data" / "processed" / "detections").resolve()
     assert cfg.paths.previews_dir == (root / "data" / "processed" / "previews").resolve()
@@ -37,7 +40,10 @@ def test_default_config_uses_relative_project_paths(monkeypatch) -> None:
     assert cfg.astrometry.solve_field_bin == "solve-field"
     assert cfg.telescope.default_focal_length_mm == 4000.0
     assert cfg.telescope.min_valid_focal_length_mm == 50.0
-    assert cfg.detection.thresh_sigma == 3.5
+    assert cfg.calibration.enabled is True
+    assert cfg.calibration.prefer_nearest_night is True
+    assert cfg.detection.calibrated_thresh_sigma == 2.0
+    assert cfg.detection.raw_thresh_sigma == 3.5
     assert cfg.detection.elongation_threshold == 2.0
     assert cfg.detection.deblend_cont == 1.0
     assert cfg.plotting_backend == "Agg"
@@ -54,7 +60,9 @@ def test_env_data_dir_redirects_all_subdirectories(monkeypatch, tmp_path: Path) 
 
     assert cfg.paths.data_dir == server_data.resolve()
     assert cfg.paths.raw_dir == (server_data / "raw").resolve()
+    assert cfg.paths.calibration_dir == (server_data / "calibration").resolve()
     assert cfg.paths.calibrated_dir == (server_data / "calibrated").resolve()
+    assert cfg.paths.masters_dir == (server_data / "calibrated" / "masters").resolve()
     assert cfg.paths.processed_dir == (server_data / "processed").resolve()
     assert cfg.paths.detections_dir == (server_data / "processed" / "detections").resolve()
     assert cfg.paths.previews_dir == (server_data / "processed" / "previews").resolve()

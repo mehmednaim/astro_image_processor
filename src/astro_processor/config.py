@@ -17,7 +17,9 @@ class PathsConfig:
 
     data_dir: Path
     raw_dir: Path
+    calibration_dir: Path
     calibrated_dir: Path
+    masters_dir: Path
     processed_dir: Path
     detections_dir: Path
     previews_dir: Path
@@ -27,7 +29,9 @@ class PathsConfig:
         for directory in (
             self.data_dir,
             self.raw_dir,
+            self.calibration_dir,
             self.calibrated_dir,
+            self.masters_dir,
             self.processed_dir,
             self.detections_dir,
             self.previews_dir,
@@ -52,12 +56,29 @@ class TelescopeConfig:
 
 
 @dataclass(frozen=True)
+class CalibrationConfig:
+    """Parameters for optional CCD Bias/Dark/Flat calibration with ccdproc."""
+
+    enabled: bool = True
+    combine_method: str = "average"
+    sigma_clip: bool = True
+    sigma_clip_low_thresh: float = 3.0
+    sigma_clip_high_thresh: float = 3.0
+    scale_dark_by_exptime: bool = True
+    prefer_nearest_night: bool = True
+    max_date_diff_days: float = 30.0
+    min_flat_value: float = 0.01
+    save_masters: bool = True
+
+
+@dataclass(frozen=True)
 class DetectionConfig:
     """Parameters governing SEP background subtraction, extraction, and AUTO mode detection."""
 
     bkg_box_size: int = 64
     bkg_filter_size: int = 3
-    thresh_sigma: float = 3.5
+    calibrated_thresh_sigma: float = 2.0
+    raw_thresh_sigma: float = 3.5
     deblend_cont: float = 1.0
     min_area_small_sensor: int = 12
     min_area_large_sensor: int = 25
@@ -77,6 +98,7 @@ class AppConfig:
     paths: PathsConfig
     astrometry: AstrometryConfig
     telescope: TelescopeConfig
+    calibration: CalibrationConfig
     detection: DetectionConfig
     plotting_backend: str
     fits_extensions: tuple[str, ...]
@@ -134,6 +156,7 @@ def load_config(
     paths_cfg: dict[str, Any] = raw_cfg.get("paths", {})
     astrometry_cfg: dict[str, Any] = raw_cfg.get("astrometry", {})
     telescope_cfg: dict[str, Any] = raw_cfg.get("telescope", {})
+    calibration_cfg: dict[str, Any] = raw_cfg.get("calibration", {})
     detection_cfg: dict[str, Any] = raw_cfg.get("detection", {})
     plotting_cfg: dict[str, Any] = raw_cfg.get("plotting", {})
     fits_cfg: dict[str, Any] = raw_cfg.get("fits", {})
@@ -146,10 +169,18 @@ def load_config(
         if (env_raw := _read_env("ASTRO_RAW_DIR"))
         else _resolve_path(paths_cfg.get("raw_subdir", "raw"), data_dir)
     )
+    calibration_dir = (
+        _resolve_path(env_cal_in, project_root)
+        if (env_cal_in := _read_env("ASTRO_CALIBRATION_DIR"))
+        else _resolve_path(paths_cfg.get("calibration_subdir", "calibration"), data_dir)
+    )
     calibrated_dir = (
         _resolve_path(env_cal, project_root)
         if (env_cal := _read_env("ASTRO_CALIBRATED_DIR"))
         else _resolve_path(paths_cfg.get("calibrated_subdir", "calibrated"), data_dir)
+    )
+    masters_dir = _resolve_path(
+        paths_cfg.get("masters_subdir", "masters"), calibrated_dir
     )
     processed_dir = (
         _resolve_path(env_proc, project_root)
@@ -181,10 +212,40 @@ def load_config(
         telescope_cfg.get("min_valid_focal_length_mm", 50.0)
     )
 
+    calibration = CalibrationConfig(
+        enabled=bool(calibration_cfg.get("enabled", True)),
+        combine_method=str(calibration_cfg.get("combine_method", "average")),
+        sigma_clip=bool(calibration_cfg.get("sigma_clip", True)),
+        sigma_clip_low_thresh=float(calibration_cfg.get("sigma_clip_low_thresh", 3.0)),
+        sigma_clip_high_thresh=float(
+            calibration_cfg.get("sigma_clip_high_thresh", 3.0)
+        ),
+        scale_dark_by_exptime=bool(calibration_cfg.get("scale_dark_by_exptime", True)),
+        prefer_nearest_night=bool(calibration_cfg.get("prefer_nearest_night", True)),
+        max_date_diff_days=float(calibration_cfg.get("max_date_diff_days", 30.0)),
+        min_flat_value=float(calibration_cfg.get("min_flat_value", 0.01)),
+        save_masters=bool(calibration_cfg.get("save_masters", True)),
+    )
+
+    legacy_thresh = detection_cfg.get("thresh_sigma")
+    calibrated_thresh_sigma = float(
+        detection_cfg.get(
+            "calibrated_thresh_sigma",
+            legacy_thresh if legacy_thresh is not None else 2.0,
+        )
+    )
+    raw_thresh_sigma = float(
+        detection_cfg.get(
+            "raw_thresh_sigma",
+            legacy_thresh if legacy_thresh is not None else 3.5,
+        )
+    )
+
     detection = DetectionConfig(
         bkg_box_size=int(detection_cfg.get("bkg_box_size", 64)),
         bkg_filter_size=int(detection_cfg.get("bkg_filter_size", 3)),
-        thresh_sigma=float(detection_cfg.get("thresh_sigma", 3.5)),
+        calibrated_thresh_sigma=calibrated_thresh_sigma,
+        raw_thresh_sigma=raw_thresh_sigma,
         deblend_cont=float(detection_cfg.get("deblend_cont", 1.0)),
         min_area_small_sensor=int(detection_cfg.get("min_area_small_sensor", 12)),
         min_area_large_sensor=int(detection_cfg.get("min_area_large_sensor", 25)),
@@ -211,7 +272,9 @@ def load_config(
         paths=PathsConfig(
             data_dir=data_dir,
             raw_dir=raw_dir,
+            calibration_dir=calibration_dir,
             calibrated_dir=calibrated_dir,
+            masters_dir=masters_dir,
             processed_dir=processed_dir,
             detections_dir=detections_dir,
             previews_dir=previews_dir,
@@ -224,6 +287,7 @@ def load_config(
             default_focal_length_mm=default_focal_length_mm,
             min_valid_focal_length_mm=min_valid_focal_length_mm,
         ),
+        calibration=calibration,
         detection=detection,
         plotting_backend=plotting_backend,
         fits_extensions=extensions,

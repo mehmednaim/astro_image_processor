@@ -6,7 +6,9 @@
 paths:
   data_dir: "data"
   raw_subdir: "raw"
+  calibration_subdir: "calibration"
   calibrated_subdir: "calibrated"
+  masters_subdir: "masters"
   processed_subdir: "processed"
   detections_subdir: "detections"
   previews_subdir: "previews"
@@ -26,12 +28,26 @@ telescope:
   default_focal_length_mm: 4000.0
   min_valid_focal_length_mm: 50.0
 
+calibration:
+  # Optional CCD calibration (Bias / Dark / Flat); falls back to raw with warning if missing/mismatched
+  enabled: true
+  combine_method: "average"
+  sigma_clip: true
+  sigma_clip_low_thresh: 3.0
+  sigma_clip_high_thresh: 3.0
+  scale_dark_by_exptime: true
+  prefer_nearest_night: true
+  max_date_diff_days: 30.0
+  min_flat_value: 0.01
+  save_masters: true
+
 detection:
   # 2D background mesh and median filter size (pixels)
   bkg_box_size: 64
   bkg_filter_size: 3
-  # SEP detection threshold in units of background RMS
-  thresh_sigma: 3.5
+  # SEP detection threshold in units of background RMS (auto-selected via FITS CALSTAT)
+  calibrated_thresh_sigma: 2.0
+  raw_thresh_sigma: 3.5
   # Keep star streaks intact instead of splitting along brightness ripples
   deblend_cont: 1.0
   # Sensor-scale-aware hot-pixel rejection (small: <=1024px, large: >=2048px)

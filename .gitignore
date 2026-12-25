@@ -26,6 +26,8 @@ ENV/
 # Keep data directory structure via .gitkeep, ignore data contents
 data/raw/*
 !data/raw/.gitkeep
+data/calibration/*
+!data/calibration/.gitkeep
 data/calibrated/*
 !data/calibrated/.gitkeep
 data/processed/*

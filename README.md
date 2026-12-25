@@ -16,18 +16,21 @@ astro_image_processor/
 ├── requirements.txt            # Python bağımlılıkları
 ├── data/
 │   ├── raw/                    # Ham astronomik FITS görüntüleri
-│   ├── calibrated/             # Bias/Dark/Flat kalibrasyonlu görüntüler
+│   ├── calibration/            # Ham Bias / Dark / Flat kalibrasyon kareleri
+│   ├── calibrated/             # Kalibre edilmiş görüntüler ve masters/ klasörü
 │   └── processed/              # Son işlenmiş çıktılar (detections/ ve previews/)
 ├── src/
 │   └── astro_processor/
 │       ├── __init__.py
 │       ├── config.py           # config.yaml + .env okuyucu (sabit yol yok)
 │       ├── fits_io.py          # FITS okuma, header özeti, jd_mid ve takip ipucu
+│       ├── calibration.py      # ccdproc tabanlı opsiyonel Bias/Dark/Flat kalibrasyonu
 │       ├── detector.py         # SEP arka plan, kaynak tespiti, AUTO mod ve CSV/JSON çıktı
 │       └── preview.py          # Matplotlib (Agg) başsız PNG önizleme üretici
 └── tests/
     ├── test_config.py          # Yapılandırma testleri
     ├── test_fits_io.py         # FITS okuma ve header testleri
+    ├── test_calibration.py     # Bias/Dark/Flat kalibrasyon ve fallback testleri
     └── test_detector.py        # Tespit, AUTO takip ve önizleme testleri
 ```
 
