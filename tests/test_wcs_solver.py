@@ -208,12 +208,17 @@ def test_solve_wcs_with_mock_solve_field_enriches_detections_and_saves_outputs(
     index_dir.mkdir()
     (index_dir / "index-4206.fits").write_bytes(b"dummy")
 
-    # Create a tiny executable mock solve-field script
+    # Create a tiny executable mock solve-field script that also checks astrometry.cfg
     mock_bin = tmp_path / "mock-solve-field"
     mock_bin.write_text(
         f"""#!/usr/bin/env python3
-import shutil, sys
+import pathlib, shutil, sys
 args = sys.argv[1:]
+cfg_path = pathlib.Path(args[args.index("--config") + 1])
+cfg_text = cfg_path.read_text(encoding="utf-8")
+assert "inparallel" in cfg_text
+assert "add_path " in cfg_text
+assert "autoindex" in cfg_text
 wcs_out = args[args.index("--wcs") + 1]
 solved_out = args[args.index("--solved") + 1]
 shutil.copyfile({str(template_wcs_path)!r}, wcs_out)

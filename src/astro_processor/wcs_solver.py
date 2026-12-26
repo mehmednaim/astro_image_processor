@@ -425,7 +425,7 @@ def solve_wcs(
         tmp_dir = Path(tmp)
         tmp_cfg = tmp_dir / "astrometry.cfg"
         tmp_cfg.write_text(
-            f"inparallel\nadd_path {index_dir}\n",
+            f"inparallel\nadd_path {index_dir}\nautoindex\n",
             encoding="utf-8",
         )
 
