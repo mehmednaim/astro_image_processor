@@ -43,6 +43,13 @@ from astro_processor.fits_io import (
     scan_fits_directory,
 )
 from astro_processor.preview import save_detection_preview
+from astro_processor.streak_detector import (
+    DirectionalStreakResult,
+    StreakStarMidpoint,
+    build_streak_matched_kernel,
+    detect_nt_star_midpoints,
+    estimate_expected_streak_length_px,
+)
 from astro_processor.wcs_solver import (
     WcsSolveResult,
     apply_wcs_to_detections,
@@ -52,6 +59,7 @@ from astro_processor.wcs_solver import (
     solve_and_enrich_detections,
     solve_wcs,
     write_stars_xyls,
+    write_xy_flux_xyls,
 )
 
 __all__ = [
@@ -63,10 +71,12 @@ __all__ = [
     "CalibrationResult",
     "Detection",
     "DetectionConfig",
+    "DirectionalStreakResult",
     "FitsImage",
     "FitsMetadata",
     "FrameDetectionResult",
     "PathsConfig",
+    "StreakStarMidpoint",
     "TelescopeConfig",
     "TrackingHint",
     "TrackingMode",
@@ -76,11 +86,14 @@ __all__ = [
     "build_master_dark",
     "build_master_flat",
     "build_solve_field_command",
+    "build_streak_matched_kernel",
     "calibrate_fits_file",
     "calibrate_fits_image",
     "classify_calibration_frame",
     "detect_fits_file",
+    "detect_nt_star_midpoints",
     "detect_sources",
+    "estimate_expected_streak_length_px",
     "extract_wcs_metrics",
     "format_metadata_summary",
     "format_metadata_table",
@@ -98,5 +111,6 @@ __all__ = [
     "solve_and_enrich_detections",
     "solve_wcs",
     "write_stars_xyls",
+    "write_xy_flux_xyls",
 ]
 __version__ = "0.1.0"

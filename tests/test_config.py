@@ -43,6 +43,9 @@ def test_default_config_uses_relative_project_paths(monkeypatch) -> None:
     assert cfg.astrometry.scale_tolerance_pct == 15.0
     assert cfg.astrometry.tweak_order == 2
     assert cfg.astrometry.min_stars_for_xyls == 6
+    assert cfg.astrometry.use_directional_nt_stars is True
+    assert cfg.astrometry.nt_matched_filter_thresh_sigma == 5.0
+    assert cfg.astrometry.nt_edge_margin_extra_px == 4.0
     assert cfg.telescope.default_focal_length_mm == 4000.0
     assert cfg.telescope.min_valid_focal_length_mm == 50.0
     assert cfg.calibration.enabled is True

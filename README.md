@@ -26,6 +26,7 @@ astro_image_processor/
 │       ├── fits_io.py          # FITS okuma, header özeti, jd_mid ve takip ipucu
 │       ├── calibration.py      # ccdproc tabanlı opsiyonel Bias/Dark/Flat kalibrasyonu
 │       ├── detector.py         # SEP arka plan, kaynak tespiti, AUTO mod ve CSV/JSON çıktı
+│       ├── streak_detector.py  # NT kareleri için yönlü eşleşmeli filtre ve kenar korumalı yıldız izi tespiti
 │       ├── preview.py          # Matplotlib (Agg) başsız PNG önizleme üretici
 │       └── wcs_solver.py       # Yerel astrometry.net (solve-field) WCS çözücü ve RA/Dec eşleme
 └── tests/
@@ -33,6 +34,7 @@ astro_image_processor/
     ├── test_fits_io.py         # FITS okuma ve header testleri
     ├── test_calibration.py     # Bias/Dark/Flat kalibrasyon ve fallback testleri
     ├── test_detector.py        # Tespit, AUTO takip ve önizleme testleri
+    ├── test_streak_detector.py # Yönlü eşleşmeli filtre ve kenar koruması testleri
     └── test_wcs_solver.py      # Yerel WCS çözücü, XYLS ve RA/Dec dönüşüm testleri
 ```
 

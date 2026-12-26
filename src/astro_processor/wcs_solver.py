@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from astropy.io import fits
-from astropy.wcs import WCS
+from astropy.wcs import FITSFixedWarning, WCS
 from astropy.wcs.utils import proj_plane_pixel_scales
 
 from astro_processor.config import AppConfig, AstrometryConfig
@@ -24,7 +24,8 @@ from astro_processor.detector import (
     save_detections_csv,
     save_detections_json,
 )
-from astro_processor.fits_io import FitsImage, FitsMetadata
+from astro_processor.fits_io import FitsImage, FitsMetadata, TrackingMode
+from astro_processor.streak_detector import detect_nt_star_midpoints
 
 _NON_WCS_HEADER_KEYS: frozenset[str] = frozenset(
     {
@@ -81,6 +82,31 @@ def _has_index_files(index_dir: Path) -> bool:
     return False
 
 
+def write_xy_flux_xyls(
+    xs_zero_based: Sequence[float],
+    ys_zero_based: Sequence[float],
+    fluxes: Sequence[float],
+    output_path: str | Path,
+) -> int:
+    """Write 0-based (x, y) star coordinates and flux weights as a 1-based FITS XYLS table."""
+    if not xs_zero_based:
+        return 0
+    xs = np.array(xs_zero_based, dtype=np.float64) + 1.0
+    ys = np.array(ys_zero_based, dtype=np.float64) + 1.0
+    fl = np.array(fluxes, dtype=np.float64)
+
+    cols = [
+        fits.Column(name="X", format="D", array=xs),
+        fits.Column(name="Y", format="D", array=ys),
+        fits.Column(name="FLUX", format="D", array=fl),
+    ]
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    hdul = fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU.from_columns(cols)])
+    hdul.writeto(out, overwrite=True)
+    return len(xs)
+
+
 def write_stars_xyls(
     detections: Sequence[Detection],
     output_path: str | Path,
@@ -101,23 +127,12 @@ def write_stars_xyls(
     if max_stars > 0:
         stars = stars[:max_stars]
 
-    if not stars:
-        return 0
-
-    xs = np.array([d.x + 1.0 for d in stars], dtype=np.float64)
-    ys = np.array([d.y + 1.0 for d in stars], dtype=np.float64)
-    fluxes = np.array([d.flux for d in stars], dtype=np.float64)
-
-    cols = [
-        fits.Column(name="X", format="D", array=xs),
-        fits.Column(name="Y", format="D", array=ys),
-        fits.Column(name="FLUX", format="D", array=fluxes),
-    ]
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    hdul = fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU.from_columns(cols)])
-    hdul.writeto(out, overwrite=True)
-    return len(stars)
+    return write_xy_flux_xyls(
+        [d.x for d in stars],
+        [d.y for d in stars],
+        [d.flux for d in stars],
+        output_path,
+    )
 
 
 def build_solve_field_command(
@@ -429,8 +444,30 @@ def solve_wcs(
             encoding="utf-8",
         )
 
-        attempts: list[tuple[str, Path]] = []
+        # Each attempt is (method_label, cli_mode, input_path)
+        attempts: list[tuple[str, str, Path]] = []
         if detection_result is not None:
+            if (
+                detection_result.tracking_mode_detected == TrackingMode.NO_TRACKING
+                and cfg.use_directional_nt_stars
+            ):
+                mf_res = detect_nt_star_midpoints(
+                    fits_image,
+                    detection_result,
+                    thresh_sigma=cfg.nt_matched_filter_thresh_sigma,
+                    edge_margin_extra_px=cfg.nt_edge_margin_extra_px,
+                    max_stars=cfg.max_stars_for_xyls,
+                )
+                if len(mf_res.stars) >= cfg.min_stars_for_xyls:
+                    nt_xyls_path = tmp_dir / "stars_nt_directional.xyls"
+                    write_xy_flux_xyls(
+                        [s.x for s in mf_res.stars],
+                        [s.y for s in mf_res.stars],
+                        [s.peak for s in mf_res.stars],
+                        nt_xyls_path,
+                    )
+                    attempts.append(("xyls_directional", "xyls", nt_xyls_path))
+
             xyls_path = tmp_dir / "stars.xyls"
             n_stars = write_stars_xyls(
                 detection_result.detections,
@@ -439,8 +476,8 @@ def solve_wcs(
                 include_unknown=(detection_result.tracking_mode_detected is None),
             )
             if n_stars >= cfg.min_stars_for_xyls:
-                attempts.append(("xyls", xyls_path))
-            else:
+                attempts.append(("xyls", "xyls", xyls_path))
+            elif not attempts:
                 warnings_list.append(
                     f"Only {n_stars} star(s) available for XYLS mode "
                     f"(minimum {cfg.min_stars_for_xyls}); falling back to image solve."
@@ -456,10 +493,10 @@ def solve_wcs(
                     data=np.asarray(fits_image.data, dtype=np.float32),
                     header=fits_image.header,
                 ).writeto(img_input, overwrite=True)
-            attempts.append(("image", img_input))
+            attempts.append(("image", "image", img_input))
 
-        for mode, input_path in attempts:
-            out_prefix = f"solve_{mode}"
+        for method_label, cli_mode, input_path in attempts:
+            out_prefix = f"solve_{method_label}"
             wcs_path = tmp_dir / f"{out_prefix}.wcs"
             solved_path = tmp_dir / f"{out_prefix}.solved"
             cmd = build_solve_field_command(
@@ -472,18 +509,20 @@ def solve_wcs(
                 out_prefix=out_prefix,
                 wcs_path=wcs_path,
                 solved_path=solved_path,
-                mode=mode,
+                mode=cli_mode,
             )
             ok, diag = _run_solve_field(cmd, timeout_s=cfg.timeout_s)
             if ok and wcs_path.is_file():
                 try:
                     wcs_header = fits.getheader(wcs_path)
-                    wcs_obj = WCS(wcs_header)
+                    with py_warnings.catch_warnings():
+                        py_warnings.simplefilter("ignore", FITSFixedWarning)
+                        wcs_obj = WCS(wcs_header)
                     if not wcs_obj.has_celestial:
                         raise ValueError("Solved WCS header has no celestial axes.")
                 except Exception as exc:
                     warnings_list.append(
-                        f"solve-field ({mode}) produced an unreadable WCS header: {exc}"
+                        f"solve-field ({method_label}) produced an unreadable WCS header: {exc}"
                     )
                     continue
 
@@ -504,7 +543,7 @@ def solve_wcs(
                     solved=True,
                     wcs=wcs_obj,
                     wcs_header=wcs_header,
-                    method=mode,
+                    method=method_label,
                     center_ra_deg=cra,
                     center_dec_deg=cdec,
                     pixel_scale_arcsec=pscale,
@@ -516,10 +555,10 @@ def solve_wcs(
                 )
 
             if diag:
-                warnings_list.append(f"WCS attempt ({mode}) failed: {diag}")
+                warnings_list.append(f"WCS attempt ({method_label}) failed: {diag}")
             else:
                 warnings_list.append(
-                    f"WCS attempt ({mode}) did not converge for {meta.path.name}."
+                    f"WCS attempt ({method_label}) did not converge for {meta.path.name}."
                 )
 
     return _fail(f"Could not solve WCS for {meta.path.name}; continuing without ra_deg/dec_deg.")

@@ -30,6 +30,10 @@ astrometry:
   # Minimum stars in detections to prefer fast NT/TO-friendly XYLS table mode
   min_stars_for_xyls: 6
   max_stars_for_xyls: 120
+  # Directional matched filter + edge guard for NT (streaked star) XYLS plate solving
+  use_directional_nt_stars: true
+  nt_matched_filter_thresh_sigma: 5.0
+  nt_edge_margin_extra_px: 4.0
   # Downsample factor for direct FITS image fallback mode
   downsample: 2
   # Optional saving of solved .wcs header or WCS-annotated _wcs.fit

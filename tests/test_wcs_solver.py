@@ -333,3 +333,75 @@ def test_solve_wcs_reuses_existing_header_wcs_and_handles_missing_binary_or_inde
     assert float(rows[0]["ra_deg"]) == pytest.approx(120.5, abs=1e-5)
     payload = json.loads(json_file.read_text(encoding="utf-8"))
     assert payload["detections"][0]["dec_deg"] == pytest.approx(15.25, abs=1e-5)
+
+
+def test_solve_wcs_uses_xyls_directional_on_streaked_nt_frame(tmp_path: Path) -> None:
+    from astro_processor.config import DetectionConfig
+    from astro_processor.detector import detect_sources
+
+    rng = np.random.default_rng(11)
+    data = rng.normal(loc=500.0, scale=10.0, size=(512, 512)).astype(np.float32)
+    yy, xx = np.ogrid[:512, :512]
+    for cx, cy in [
+        (120, 90),
+        (360, 110),
+        (160, 220),
+        (360, 260),
+        (150, 380),
+        (350, 400),
+        (250, 150),
+    ]:
+        dx = np.maximum(0.0, np.abs(xx - cx) - 27.0)
+        data += 120.0 * np.exp(-(dx**2 + (yy - cy) ** 2) / (2.0 * 1.2**2))
+    # 1 round satellite target
+    data += 1000.0 * np.exp(-((xx - 256.0) ** 2 + (yy - 256.0) ** 2) / (2.0 * 1.6**2))
+
+    fits_path = tmp_path / "T3A4A-005NT_cal.fit"
+    header = fits.Header(
+        {
+            "DATE-OBS": "2019-08-06T17:52:55",
+            "JD": 2458702.2450810187,
+            "EXPTIME": 5.0,
+            "XBINNING": 2,
+            "YBINNING": 2,
+            "XPIXSZ": 27.0,
+            "FOCALLEN": 4000.0,
+            "OBJCTRA": "17 44 25",
+            "OBJCTDEC": "-06 12 30",
+            "CALSTAT": "BDF",
+        }
+    )
+    fits.PrimaryHDU(data=data, header=header).writeto(fits_path, overwrite=True)
+    loaded = load_fits_image(fits_path)
+    det_res = detect_sources(loaded, config=DetectionConfig(), emit_warnings=False)
+
+    known_wcs = _make_known_wcs(crpix_x=257.0, crpix_y=257.0)
+    template_wcs = tmp_path / "tpl.wcs"
+    fits.PrimaryHDU(header=known_wcs.to_header()).writeto(template_wcs, overwrite=True)
+
+    idx_dir = tmp_path / "indexes"
+    idx_dir.mkdir()
+    (idx_dir / "index-4206.fits").write_bytes(b"dummy")
+
+    mock_bin = tmp_path / "mock-solve"
+    mock_bin.write_text(
+        f"""#!/usr/bin/env python3
+import shutil, sys
+args = sys.argv[1:]
+shutil.copyfile({str(template_wcs)!r}, args[args.index("--wcs") + 1])
+open(args[args.index("--solved") + 1], "wb").write(b"1")
+""",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
+
+    astro_cfg = AstrometryConfig(
+        index_dir=idx_dir,
+        solve_field_bin=str(mock_bin),
+        use_directional_nt_stars=True,
+        min_stars_for_xyls=6,
+    )
+    wcs_res = solve_wcs(loaded, detection_result=det_res, astrometry_config=astro_cfg)
+    assert wcs_res.solved is True
+    assert wcs_res.method == "xyls_directional"
+

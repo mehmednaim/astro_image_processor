@@ -53,6 +53,9 @@ class AstrometryConfig:
     timeout_s: float = 60.0
     min_stars_for_xyls: int = 6
     max_stars_for_xyls: int = 120
+    use_directional_nt_stars: bool = True
+    nt_matched_filter_thresh_sigma: float = 5.0
+    nt_edge_margin_extra_px: float = 4.0
     downsample: int = 2
     save_wcs_header: bool = False
     save_wcs_fits: bool = False
@@ -222,6 +225,15 @@ def load_config(
         timeout_s=float(astrometry_cfg.get("timeout_s", 60.0)),
         min_stars_for_xyls=int(astrometry_cfg.get("min_stars_for_xyls", 6)),
         max_stars_for_xyls=int(astrometry_cfg.get("max_stars_for_xyls", 120)),
+        use_directional_nt_stars=bool(
+            astrometry_cfg.get("use_directional_nt_stars", True)
+        ),
+        nt_matched_filter_thresh_sigma=float(
+            astrometry_cfg.get("nt_matched_filter_thresh_sigma", 5.0)
+        ),
+        nt_edge_margin_extra_px=float(
+            astrometry_cfg.get("nt_edge_margin_extra_px", 4.0)
+        ),
         downsample=int(astrometry_cfg.get("downsample", 2)),
         save_wcs_header=bool(astrometry_cfg.get("save_wcs_header", False)),
         save_wcs_fits=bool(astrometry_cfg.get("save_wcs_fits", False)),
