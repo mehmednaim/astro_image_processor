@@ -143,11 +143,26 @@ def test_tracking_hint_precedence_header_over_filename_and_no_false_positives() 
     assert hint_to.mode == TrackingMode.TRACKING_ON
     assert hint_to.source == "filename"
 
-    # Words containing "nt" or "to" inside them must NOT false-trigger
-    for safe_name in ("POINTING_001.fit", "PHOTOMETRY_02.fits", "T6A-013.fit"):
+    # Words or prepositions/ranges containing "nt" or "_to_" must NOT false-trigger
+    for safe_name in (
+        "POINTING_001.fit",
+        "PHOTOMETRY_02.fits",
+        "T6A-013.fit",
+        "raw_to_cal.fit",
+        "stack_01_to_05.fit",
+        "STACK_01_TO_05.fit",
+        "convert-fits-to-png.fit",
+        "move to target.fit",
+        "2026-01-01_to_2026-01-02.fits",
+    ):
         hint_none = infer_tracking_hint(Path(safe_name), fits.Header())
-        assert hint_none.mode is None
+        assert hint_none.mode is None, f"Unexpected hint for {safe_name}: {hint_none}"
         assert hint_none.source == "unknown"
+
+    # Valid uppercase or digit-attached TO tokens still match properly
+    for valid_to in ("img_TO.fit", "img_01_TO_cal.fit", "t3a4a-005to.fit"):
+        h_valid = infer_tracking_hint(Path(valid_to), fits.Header())
+        assert h_valid.mode == TrackingMode.TRACKING_ON
 
 
 def test_load_fits_image_returns_contiguous_float32_and_handles_compressed_fz(
@@ -203,3 +218,84 @@ def test_scan_fits_directory_and_formatting(tmp_path: Path) -> None:
     summary = format_metadata_summary(results[1])
     assert "fallback; header=1.0" in summary
     assert "mode=AUTO" in summary
+
+
+def test_date_creation_excluded_time_obs_combined_and_timing_precedence(
+    tmp_path: Path,
+) -> None:
+    from astropy.time import Time
+
+    # 1. File-creation DATE must NEVER be treated as observation time
+    only_date_path = _write_synthetic_fits(
+        tmp_path / "creation_only.fit",
+        header_cards={"DATE": "2026-12-26T12:00:00", "EXPTIME": 5.0},
+    )
+    meta_no_obs = read_fits_metadata(only_date_path)
+    assert meta_no_obs.date_obs is None
+    assert meta_no_obs.jd is None
+    assert meta_no_obs.jd_mid is None
+
+    # 2. Split DATE-OBS + TIME-OBS are combined cleanly
+    split_path = _write_synthetic_fits(
+        tmp_path / "split_time.fit",
+        header_cards={
+            "DATE-OBS": "2019-08-06",
+            "TIME-OBS": "17:52:55.500",
+            "EXPTIME": 5.0,
+        },
+    )
+    meta_split = read_fits_metadata(split_path)
+    expected_jd = float(Time("2019-08-06T17:52:55.500", scale="utc").jd)
+    assert meta_split.date_obs == "2019-08-06T17:52:55.500"
+    assert meta_split.jd == pytest.approx(expected_jd, abs=1e-9)
+    assert meta_split.jd_mid == pytest.approx(expected_jd + 2.5 / 86400.0, abs=1e-9)
+
+    # 3. DATE-OBS takes priority over rounded/stale JD and warns on >1s discrepancy
+    stale_jd_path = _write_synthetic_fits(
+        tmp_path / "stale_jd.fit",
+        header_cards={
+            "DATE-OBS": "2026-06-26T18:30:20.750",
+            "JD": float(Time("2026-06-26T18:30:10.000", scale="utc").jd),
+            "EXPTIME": 4.0,
+        },
+    )
+    with pytest.warns(UserWarning, match="DATE-OBS and JD differ"):
+        meta_prio = read_fits_metadata(stale_jd_path)
+    true_start = float(Time("2026-06-26T18:30:20.750", scale="utc").jd)
+    assert meta_prio.jd == pytest.approx(true_start, abs=1e-9)
+    assert meta_prio.jd_mid == pytest.approx(true_start + 2.0 / 86400.0, abs=1e-9)
+
+    # 4. Missing EXPTIME emits explicit warning instead of silently shifting by 0
+    no_exp_path = _write_synthetic_fits(
+        tmp_path / "missing_exptime.fit",
+        header_cards={"DATE-OBS": "2026-06-26T18:30:20"},
+    )
+    with pytest.warns(UserWarning, match="EXPTIME is missing"):
+        meta_no_exp = read_fits_metadata(no_exp_path)
+    assert meta_no_exp.jd_mid_source == "unshifted_no_exptime"
+    assert len(meta_no_exp.timing_warnings) == 1
+
+    # 5. Explicit DATE-AVG / JD-MID and TIMESYS recording
+    avg_tt_path = _write_synthetic_fits(
+        tmp_path / "midpoint_tt.fit",
+        header_cards={
+            "DATE-OBS": "2026-06-26T18:30:20",
+            "DATE-AVG": "2026-06-26T18:30:25.125",
+            "TIMESYS": "TT",
+            "EXPTIME": 10.0,
+        },
+    )
+    meta_tt = read_fits_metadata(avg_tt_path)
+    assert meta_tt.timesys == "TT"
+    assert meta_tt.jd_mid_source == "date_avg"
+    assert meta_tt.jd_mid == pytest.approx(
+        float(Time("2026-06-26T18:30:25.125", scale="tt").jd), abs=1e-9
+    )
+
+    jd_mid_hdr_path = _write_synthetic_fits(
+        tmp_path / "jd_mid_card.fit",
+        header_cards={"JD-MID": 2461218.271122685, "EXPTIME": 10.0},
+    )
+    meta_jdmid = read_fits_metadata(jd_mid_hdr_path)
+    assert meta_jdmid.jd_mid_source == "jd_mid"
+    assert meta_jdmid.jd_mid == pytest.approx(2461218.271122685, abs=1e-9)

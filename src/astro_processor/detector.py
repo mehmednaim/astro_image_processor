@@ -41,6 +41,10 @@ CSV_COLUMNS: tuple[str, ...] = (
     "class",
     "tracking_mode_detected",
     "sep_flag",
+    "timesys",
+    "edge_distance_px",
+    "near_edge",
+    "is_saturated",
 )
 
 _MIN_AXIS_FLOOR = 1e-6
@@ -74,6 +78,10 @@ class Detection:
     object_class: str  # "target", "star", or "unknown" (serialized as "class")
     tracking_mode_detected: str  # "NT", "TO", or "UNKNOWN"
     sep_flag: int
+    timesys: str = "UTC"
+    edge_distance_px: float | None = None
+    near_edge: bool = False
+    is_saturated: bool = False
 
     def to_record(self) -> dict[str, Any]:
         """Serialize detection to a flat dictionary matching CSV_COLUMNS."""
@@ -102,6 +110,14 @@ class Detection:
             "class": self.object_class,
             "tracking_mode_detected": self.tracking_mode_detected,
             "sep_flag": self.sep_flag,
+            "timesys": self.timesys,
+            "edge_distance_px": (
+                round(self.edge_distance_px, 3)
+                if self.edge_distance_px is not None
+                else None
+            ),
+            "near_edge": self.near_edge,
+            "is_saturated": self.is_saturated,
         }
 
 
@@ -123,6 +139,7 @@ class FrameDetectionResult:
     streak_angle_coherence: float | None
     warnings: tuple[str, ...]
     detections: tuple[Detection, ...]
+    nonfinite_pixel_count: int = 0
 
     @property
     def target_count(self) -> int:
@@ -142,6 +159,8 @@ class FrameDetectionResult:
             "date_obs": meta.date_obs,
             "jd": meta.jd,
             "jd_mid": meta.jd_mid,
+            "timesys": meta.timesys,
+            "jd_mid_source": meta.jd_mid_source,
             "exptime_s": meta.exptime_s,
             "image_shape": [meta.height, meta.width],
             "sensor_shape": [meta.sensor_height, meta.sensor_width],
@@ -152,6 +171,7 @@ class FrameDetectionResult:
             "background_rms": round(self.background_rms, 4),
             "raw_source_count": self.raw_source_count,
             "filtered_hot_pixel_count": self.filtered_hot_pixel_count,
+            "nonfinite_pixel_count": self.nonfinite_pixel_count,
             "tracking_mode_requested": meta.tracking_mode.value,
             "tracking_mode_detected": (
                 self.tracking_mode_detected.value
@@ -289,6 +309,29 @@ def _is_calibrated_header(header: Any) -> bool:
     return bool(val) and val != "NONE"
 
 
+def _resolve_saturation_level(header: Any, cfg: DetectionConfig) -> float:
+    """Determine effective saturation threshold (ADU) from config, header, or bit depth."""
+    if cfg.saturation_adu is not None and cfg.saturation_adu > 0.0:
+        return float(cfg.saturation_adu)
+    if header is not None:
+        for key in ("SATURATE", "SATLEVEL", "DATAMAX"):
+            if key in header:
+                try:
+                    val = float(header[key])
+                    if np.isfinite(val) and val > 0.0:
+                        return 0.98 * val
+                except (TypeError, ValueError):
+                    continue
+        for bkey in ("ZBITPIX", "BITPIX"):
+            if bkey in header:
+                try:
+                    if int(header[bkey]) == 8:
+                        return 250.0
+                except (TypeError, ValueError):
+                    pass
+    return float(cfg.default_saturation_adu)
+
+
 def detect_sources(
     fits_image: FitsImage,
     config: DetectionConfig | None = None,
@@ -304,6 +347,7 @@ def detect_sources(
     temporarily for a single call.
     """
     cfg = config or DetectionConfig()
+    meta = fits_image.metadata
     is_calibrated = _is_calibrated_header(fits_image.header)
     effective_thresh = (
         float(thresh_sigma)
@@ -311,8 +355,50 @@ def detect_sources(
         else (cfg.calibrated_thresh_sigma if is_calibrated else cfg.raw_thresh_sigma)
     )
 
-    data = _ensure_sep_array(fits_image.data)
-    height, width = data.shape[:2]
+    raw_arr = _ensure_sep_array(fits_image.data)
+    height, width = raw_arr.shape[:2]
+
+    bad_mask = np.ascontiguousarray(~np.isfinite(raw_arr), dtype=bool)
+    nonfinite_count = int(bad_mask.sum())
+    has_bad = nonfinite_count > 0
+
+    if has_bad and nonfinite_count == raw_arr.size:
+        all_bad_warnings = list(
+            dict.fromkeys(
+                [
+                    *meta.timing_warnings,
+                    "Frame contains no finite pixels; source extraction skipped.",
+                ]
+            )
+        )
+        if emit_warnings:
+            for msg in all_bad_warnings:
+                py_warnings.warn(msg, UserWarning, stacklevel=2)
+        return FrameDetectionResult(
+            metadata=meta,
+            is_calibrated=is_calibrated,
+            thresh_sigma_used=effective_thresh,
+            background_median=0.0,
+            background_rms=0.0,
+            raw_source_count=0,
+            filtered_hot_pixel_count=0,
+            tracking_mode_detected=None,
+            tracking_confidence=0.0,
+            streak_fraction=0.0,
+            dominant_streak_angle_deg=None,
+            streak_angle_coherence=None,
+            warnings=tuple(all_bad_warnings),
+            detections=(),
+            nonfinite_pixel_count=nonfinite_count,
+        )
+
+    if has_bad:
+        finite_med = float(np.median(raw_arr[~bad_mask]))
+        data = raw_arr.copy()
+        data[bad_mask] = finite_med
+        data = _ensure_sep_array(data)
+    else:
+        data = raw_arr
 
     # Guard against small synthetic test images where box size would exceed image size
     bw = min(cfg.bkg_box_size, max(8, width // 4))
@@ -322,10 +408,19 @@ def detect_sources(
 
     sep.set_extract_pixstack(1_000_000)
 
-    bkg = sep.Background(data, bw=bw, bh=bh, fw=fw, fh=fh)
+    bkg = sep.Background(
+        data,
+        mask=bad_mask if has_bad else None,
+        bw=bw,
+        bh=bh,
+        fw=fw,
+        fh=fh,
+    )
     bkg_median = float(bkg.globalback)
     bkg_rms = float(bkg.globalrms)
     sub = data - bkg.back()
+    if has_bad:
+        sub[bad_mask] = 0.0
 
     is_large_sensor = max(width, height) >= 2048
     minarea = cfg.min_area_large_sensor if is_large_sensor else cfg.min_area_small_sensor
@@ -344,6 +439,7 @@ def detect_sources(
         sub,
         thresh=effective_thresh,
         err=err_arg,
+        mask=bad_mask if has_bad else None,
         minarea=minarea,
         deblend_cont=cfg.deblend_cont,
     )
@@ -380,30 +476,78 @@ def detect_sources(
         streak_fraction,
         dom_angle_deg,
         coherence,
-        frame_warnings,
+        mode_warnings,
     ) = _classify_tracking_mode(elongations, thetas_rad, snrs, cfg)
 
+    frame_warnings: list[str] = list(meta.timing_warnings)
+    if has_bad and nonfinite_count > 0.05 * raw_arr.size:
+        frame_warnings.append(
+            f"Frame contains {nonfinite_count} non-finite (NaN/Inf) pixels "
+            f"({100.0 * nonfinite_count / raw_arr.size:.1f}%); masked during extraction."
+        )
+    frame_warnings.extend(mode_warnings)
+
     # Check advisory tracking hint against AUTO morphology result
-    hint = fits_image.metadata.tracking_hint
+    hint = meta.tracking_hint
     if hint.mode is not None and detected_mode is not None and hint.mode != detected_mode:
         mismatch_msg = (
-            f"Tracking mode mismatch for {fits_image.metadata.path.name}: "
+            f"Tracking mode mismatch for {meta.path.name}: "
             f"{hint.source} hint indicates {hint.mode.value} ({hint.raw_value}), "
             f"but image morphology detected {detected_mode.value} "
             f"(streak_fraction={streak_fraction:.2f}). "
             f"Using AUTO image detection ({detected_mode.value})."
         )
         frame_warnings.append(mismatch_msg)
-        if emit_warnings:
-            py_warnings.warn(mismatch_msg, UserWarning, stacklevel=2)
+
+    frame_warnings = list(dict.fromkeys(frame_warnings))
+    if emit_warnings and frame_warnings:
+        for msg in frame_warnings:
+            py_warnings.warn(msg, UserWarning, stacklevel=2)
 
     detected_label = detected_mode.value if detected_mode is not None else "UNKNOWN"
+    sat_level = _resolve_saturation_level(fits_image.header, cfg)
+    edge_buf = max(0.0, float(cfg.edge_margin_px))
 
     # Build provisional records and sort deterministically (targets first by flux, then stars)
     provisional: list[tuple[int, float, dict[str, Any]]] = []
-    meta = fits_image.metadata
     for idx in range(len(valid_objs)):
         obj = valid_objs[idx]
+        x_val = float(obj["x"])
+        y_val = float(obj["y"])
+        a_val = float(obj["a"])
+        b_val = float(obj["b"])
+        theta_r = float(obj["theta"])
+        sep_flag = int(obj["flag"])
+
+        edge_dist = max(
+            0.0,
+            float(min(x_val, (width - 1) - x_val, y_val, (height - 1) - y_val)),
+        )
+        cos_t = math.cos(theta_r)
+        sin_t = math.sin(theta_r)
+        ext_x = math.hypot(2.0 * a_val * cos_t, 2.0 * b_val * sin_t) + edge_buf
+        ext_y = math.hypot(2.0 * a_val * sin_t, 2.0 * b_val * cos_t) + edge_buf
+        near_edge = bool(
+            x_val < ext_x
+            or x_val > (width - 1) - ext_x
+            or y_val < ext_y
+            or y_val > (height - 1) - ext_y
+            or (sep_flag & 8) != 0
+        )
+
+        x0 = max(0, min(width - 1, int(obj["xmin"])))
+        x1 = max(x0 + 1, min(width, int(obj["xmax"]) + 1))
+        y0 = max(0, min(height - 1, int(obj["ymin"])))
+        y1 = max(y0 + 1, min(height, int(obj["ymax"]) + 1))
+        patch = raw_arr[y0:y1, x0:x1]
+        finite_patch = patch[np.isfinite(patch)]
+        max_adu = (
+            float(np.max(finite_patch))
+            if finite_patch.size > 0
+            else float(bkg_median + float(obj["peak"]))
+        )
+        is_saturated = bool(max_adu >= sat_level or (sep_flag & 4) != 0)
+
         elong = float(elongations[idx])
         shape_cls = "streak" if elong >= cfg.elongation_threshold else "point"
         obj_cls = _semantic_class(shape_cls, detected_mode)
@@ -414,21 +558,24 @@ def detect_sources(
                 sort_group,
                 -flux_val,
                 {
-                    "x": float(obj["x"]),
-                    "y": float(obj["y"]),
+                    "x": x_val,
+                    "y": y_val,
                     "x_err": _safe_centroid_err(float(obj["errx2"])),
                     "y_err": _safe_centroid_err(float(obj["erry2"])),
                     "flux": flux_val,
                     "peak": float(obj["peak"]),
                     "snr": float(snrs[idx]),
                     "npix": int(obj["npix"]),
-                    "a": float(obj["a"]),
-                    "b": float(obj["b"]),
-                    "theta_deg": float(math.degrees(float(obj["theta"]))),
+                    "a": a_val,
+                    "b": b_val,
+                    "theta_deg": float(math.degrees(theta_r)),
                     "elongation": elong,
                     "shape_class": shape_cls,
                     "object_class": obj_cls,
-                    "sep_flag": int(obj["flag"]),
+                    "sep_flag": sep_flag,
+                    "edge_distance_px": edge_dist,
+                    "near_edge": near_edge,
+                    "is_saturated": is_saturated,
                 },
             )
         )
@@ -461,6 +608,10 @@ def detect_sources(
             object_class=fields["object_class"],
             tracking_mode_detected=detected_label,
             sep_flag=fields["sep_flag"],
+            timesys=meta.timesys,
+            edge_distance_px=fields["edge_distance_px"],
+            near_edge=fields["near_edge"],
+            is_saturated=fields["is_saturated"],
         )
         for seq, (_, _, fields) in enumerate(provisional, start=1)
     )
@@ -480,6 +631,7 @@ def detect_sources(
         streak_angle_coherence=coherence,
         warnings=tuple(frame_warnings),
         detections=detections,
+        nonfinite_pixel_count=nonfinite_count,
     )
 
 
@@ -531,6 +683,7 @@ def detect_fits_file(
         dtype=np.float32,
         default_focal_length_mm=default_focal,
         min_valid_focal_length_mm=min_focal,
+        emit_warnings=False,
     )
     result = detect_sources(
         fits_image,

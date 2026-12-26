@@ -59,6 +59,9 @@ class AstrometryConfig:
     downsample: int = 2
     save_wcs_header: bool = False
     save_wcs_fits: bool = False
+    min_matched_stars: int = 5
+    max_residual_rms_arcsec: float = 5.0
+    allow_nt_image_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -102,6 +105,9 @@ class DetectionConfig:
     elongation_threshold: float = 2.0
     nt_min_streak_fraction: float = 0.35
     min_sources_for_auto: int = 3
+    edge_margin_px: float = 5.0
+    saturation_adu: float | None = None
+    default_saturation_adu: float = 62000.0
 
 
 @dataclass(frozen=True)
@@ -237,6 +243,13 @@ def load_config(
         downsample=int(astrometry_cfg.get("downsample", 2)),
         save_wcs_header=bool(astrometry_cfg.get("save_wcs_header", False)),
         save_wcs_fits=bool(astrometry_cfg.get("save_wcs_fits", False)),
+        min_matched_stars=int(astrometry_cfg.get("min_matched_stars", 5)),
+        max_residual_rms_arcsec=float(
+            astrometry_cfg.get("max_residual_rms_arcsec", 5.0)
+        ),
+        allow_nt_image_fallback=bool(
+            astrometry_cfg.get("allow_nt_image_fallback", False)
+        ),
     )
 
     default_focal_env = _read_env("ASTRO_DEFAULT_FOCAL_LENGTH_MM")
@@ -278,6 +291,9 @@ def load_config(
         )
     )
 
+    raw_sat_adu = detection_cfg.get("saturation_adu")
+    saturation_adu = float(raw_sat_adu) if raw_sat_adu is not None else None
+
     detection = DetectionConfig(
         bkg_box_size=int(detection_cfg.get("bkg_box_size", 64)),
         bkg_filter_size=int(detection_cfg.get("bkg_filter_size", 3)),
@@ -296,6 +312,11 @@ def load_config(
         elongation_threshold=float(detection_cfg.get("elongation_threshold", 2.0)),
         nt_min_streak_fraction=float(detection_cfg.get("nt_min_streak_fraction", 0.35)),
         min_sources_for_auto=int(detection_cfg.get("min_sources_for_auto", 3)),
+        edge_margin_px=float(detection_cfg.get("edge_margin_px", 5.0)),
+        saturation_adu=saturation_adu,
+        default_saturation_adu=float(
+            detection_cfg.get("default_saturation_adu", 62000.0)
+        ),
     )
 
     plotting_backend = _read_env("MPLBACKEND") or plotting_cfg.get("backend", "Agg")

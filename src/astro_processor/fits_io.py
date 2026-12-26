@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import warnings as py_warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -23,14 +24,30 @@ DEFAULT_FITS_EXTENSIONS: tuple[str, ...] = (
     ".fit.fz",
 )
 
-# Matches NT or TO tokens preceded by start/digit/separator and followed by end/separator/paren
-# (e.g. "T3A4A-005NT (2019_08_06...)", "img_TO.fit"), avoiding accidental matches inside words.
+# Matches NT or TO tracking tokens (e.g. "T3A4A-005NT (...)", "005TO", "img_TO.fit")
+# while rejecting English preposition/range tokens like "raw_to_cal.fit" or "STACK_01_TO_05.fit".
 _FILENAME_TRACKING_RE = re.compile(
-    r"(?:^|[\d_\-\s])(NT|TO)(?=$|[\s_\-\.\(])",
-    re.IGNORECASE,
+    r"(?:^|[\d_\-\s])(?P<nt>[Nn][Tt])(?=$|[\s_\-\.\(])"
+    r"|\d(?P<to_digit>[Tt][Oo])(?=$|[\s_\-\.\(])"
+    r"|(?:^|(?<!\d)[_\-\s])(?P<to_word>TO)(?=$|[\s_\-\.\(])"
+    r"|(?:(?<=\d)[_\-\s])(?P<to_after_num>TO)(?=$|[\.\(]|[\s_\-](?!\d))"
 )
 
 _RADIANS_TO_ARCSEC = 206.26480624709636
+
+_TIMESYS_SCALE_MAP: dict[str, tuple[str, str, float]] = {
+    "UTC": ("UTC", "utc", 0.0),
+    "UT": ("UTC", "utc", 0.0),
+    "UT1": ("UT1", "ut1", 0.0),
+    "TAI": ("TAI", "tai", 0.0),
+    "TT": ("TT", "tt", 0.0),
+    "TDT": ("TT", "tt", 0.0),
+    "ET": ("TT", "tt", 0.0),
+    "TDB": ("TDB", "tdb", 0.0),
+    "TCG": ("TCG", "tcg", 0.0),
+    "TCB": ("TCB", "tcb", 0.0),
+    "GPS": ("GPS", "tai", 19.0),
+}
 
 
 class TrackingMode(str, Enum):
@@ -98,6 +115,9 @@ class FitsMetadata:
     has_wcs: bool
     tracking_mode: TrackingMode
     tracking_hint: TrackingHint
+    timesys: str = "UTC"
+    jd_mid_source: str | None = None
+    timing_warnings: tuple[str, ...] = ()
 
 
 @dataclass
@@ -190,9 +210,13 @@ def infer_tracking_hint(file_path: str | Path, header: fits.Header) -> TrackingH
 
     match = _FILENAME_TRACKING_RE.search(stem)
     if match:
-        token = match.group(1).upper()
-        mode = TrackingMode.NO_TRACKING if token == "NT" else TrackingMode.TRACKING_ON
-        return TrackingHint(mode=mode, source="filename", raw_value=token)
+        matched_val = next((g for g in match.groups() if g is not None), None)
+        if matched_val is not None:
+            token = matched_val.upper()
+            mode = (
+                TrackingMode.NO_TRACKING if token == "NT" else TrackingMode.TRACKING_ON
+            )
+            return TrackingHint(mode=mode, source="filename", raw_value=token)
 
     return TrackingHint(mode=None, source="unknown", raw_value=None)
 
@@ -242,36 +266,172 @@ def find_image_hdu_index(hdul: fits.HDUList) -> int:
     raise ValueError("No 2D image HDU found in FITS file.")
 
 
+def _has_time_of_day(iso_text: str) -> bool:
+    return "T" in iso_text.upper() or ":" in iso_text
+
+
+def _extract_date_obs(header: fits.Header) -> str | None:
+    """Extract observation timestamp without falling back to file-creation DATE."""
+    raw_date_obs = _to_str(_first_present(header, ("DATE-OBS", "DATE_OBS")))
+    if raw_date_obs is None:
+        return None
+    if not _has_time_of_day(raw_date_obs):
+        time_part = _to_str(_first_present(header, ("TIME-OBS", "TIME_OBS", "UT", "UTC")))
+        if time_part and ":" in time_part:
+            return f"{raw_date_obs}T{time_part}"
+    return raw_date_obs
+
+
+def _resolve_timesys(header: fits.Header) -> tuple[str, str, float, list[str]]:
+    """Resolve FITS TIMESYS into (normalized_label, astropy_scale, offset_s, warnings)."""
+    raw_ts = _to_str(_first_present(header, ("TIMESYS",)))
+    if raw_ts is None:
+        return "UTC", "utc", 0.0, []
+    key = raw_ts.upper()
+    if key in _TIMESYS_SCALE_MAP:
+        label, scale, offset_s = _TIMESYS_SCALE_MAP[key]
+        return label, scale, offset_s, []
+    return (
+        "UTC",
+        "utc",
+        0.0,
+        [f"Unrecognized FITS TIMESYS={raw_ts!r}; defaulting to UTC."],
+    )
+
+
+def _parse_astropy_time(
+    iso_value: str, astropy_scale: str, offset_s: float = 0.0
+) -> Time | None:
+    try:
+        t = Time(iso_value, scale=astropy_scale)
+        if offset_s != 0.0:
+            t = t + offset_s * u.s
+        return t
+    except Exception:
+        return None
+
+
 def _compute_jd_and_mid(
     header: fits.Header,
     date_obs: str | None,
     exptime_s: float | None,
-) -> tuple[float | None, float | None]:
-    """Compute exposure-start JD and mid-exposure JD (jd_mid).
+    *,
+    astropy_scale: str = "utc",
+    offset_s: float = 0.0,
+) -> tuple[float | None, float | None, str | None, list[str]]:
+    """Compute exposure-start JD and mid-exposure JD (jd_mid) with provenance and warnings.
 
-    NOTE: This assumes FITS DATE-OBS and JD record the exposure START time
-    (standard MaxIm DL / SBFITSEXT convention observed in our telescope files),
-    so ``jd_mid = jd + (exptime_s / 2) / 86400.0``. If future cameras log
-    exposure midpoint or end time, this reference convention can be made
-    configurable via ``config.yaml``.
+    Precedence:
+    - For ``jd`` (start): full ``DATE-OBS`` > ``MJD-OBS`` > ``JD`` > date-only ``DATE-OBS``.
+    - For ``jd_mid``: explicit midpoint headers (``DATE-AVG`` > ``MJD-AVG``/``MJD-MID`` >
+      ``JD-MID``/``JD_MID``/``JD-AVG``/``MIDPOINT``) take priority; otherwise ``jd`` is
+      shifted by ``+exptime_s / 2``. Missing or negative ``EXPTIME`` emits a warning.
     """
-    jd = _to_float(_first_present(header, ("JD",)))
-    if jd is None:
-        mjd = _to_float(_first_present(header, ("MJD-OBS",)))
-        if mjd is not None:
-            jd = mjd + 2400000.5
-    if jd is None and date_obs is not None:
-        try:
-            jd = float(Time(date_obs, scale="utc").jd)
-        except Exception:
-            jd = None
+    warnings_list: list[str] = []
 
+    t_date_obs: Time | None = None
+    jd_date_obs: float | None = None
+    jd_date_only: float | None = None
+    if date_obs is not None:
+        parsed_t = _parse_astropy_time(date_obs, astropy_scale, offset_s)
+        if parsed_t is not None:
+            if _has_time_of_day(date_obs):
+                t_date_obs = parsed_t
+                jd_date_obs = float(parsed_t.jd)
+            else:
+                jd_date_only = float(parsed_t.jd)
+
+    mjd_obs = _to_float(_first_present(header, ("MJD-OBS", "MJD_OBS")))
+    jd_mjd_obs = (mjd_obs + 2400000.5) if mjd_obs is not None else None
+    jd_hdr = _to_float(_first_present(header, ("JD",)))
+
+    if jd_date_obs is not None and jd_hdr is not None:
+        diff_s = abs(jd_date_obs - jd_hdr) * 86400.0
+        if diff_s > 1.0:
+            warnings_list.append(
+                f"FITS DATE-OBS and JD differ by {diff_s:.2f}s; prioritizing DATE-OBS."
+            )
+    elif jd_date_obs is not None and jd_mjd_obs is not None:
+        diff_s = abs(jd_date_obs - jd_mjd_obs) * 86400.0
+        if diff_s > 1.0:
+            warnings_list.append(
+                f"FITS DATE-OBS and MJD-OBS differ by {diff_s:.2f}s; prioritizing DATE-OBS."
+            )
+
+    jd: float | None = None
+    start_source: str | None = None
+    if jd_date_obs is not None:
+        jd = jd_date_obs
+        start_source = "date_obs"
+    elif jd_mjd_obs is not None:
+        jd = jd_mjd_obs
+        start_source = "mjd_obs"
+    elif jd_hdr is not None:
+        jd = jd_hdr
+        start_source = "jd"
+    elif jd_date_only is not None:
+        jd = jd_date_only
+        start_source = "date_obs_date_only"
+        warnings_list.append(
+            f"DATE-OBS ({date_obs!r}) has no time-of-day component; JD defaults to 00:00."
+        )
+
+    # Check explicit exposure-midpoint keywords first
     jd_mid: float | None = None
-    if jd is not None and exptime_s is not None and exptime_s >= 0:
-        jd_mid = jd + (exptime_s / 2.0) / 86400.0
-    elif jd is not None:
-        jd_mid = jd
-    return jd, jd_mid
+    jd_mid_source: str | None = None
+
+    date_avg = _to_str(_first_present(header, ("DATE-AVG", "DATE_AVG")))
+    if date_avg is not None and _has_time_of_day(date_avg):
+        t_avg = _parse_astropy_time(date_avg, astropy_scale, offset_s)
+        if t_avg is not None:
+            jd_mid = float(t_avg.jd)
+            jd_mid_source = "date_avg"
+
+    if jd_mid is None:
+        mjd_avg = _to_float(
+            _first_present(header, ("MJD-AVG", "MJD_AVG", "MJD-MID", "MJD_MID"))
+        )
+        if mjd_avg is not None:
+            jd_mid = mjd_avg + 2400000.5
+            jd_mid_source = "mjd_avg"
+
+    if jd_mid is None:
+        jd_mid_explicit = _to_float(
+            _first_present(header, ("JD-MID", "JD_MID", "JD-AVG", "JD_AVG"))
+        )
+        if jd_mid_explicit is not None and jd_mid_explicit > 0.0:
+            jd_mid = jd_mid_explicit
+            jd_mid_source = "jd_mid"
+        else:
+            midpoint_val = _to_float(_first_present(header, ("MIDPOINT",)))
+            if midpoint_val is not None and midpoint_val > 2400000.0:
+                jd_mid = midpoint_val
+                jd_mid_source = "jd_mid"
+
+    if jd_mid is not None:
+        if jd is None:
+            if exptime_s is not None and exptime_s >= 0.0:
+                jd = jd_mid - (exptime_s / 2.0) / 86400.0
+            else:
+                jd = jd_mid
+        return jd, jd_mid, jd_mid_source, warnings_list
+
+    if jd is not None:
+        if exptime_s is not None and exptime_s >= 0.0:
+            if t_date_obs is not None:
+                jd_mid = float((t_date_obs + (exptime_s / 2.0) * u.s).jd)
+            else:
+                jd_mid = jd + (exptime_s / 2.0) / 86400.0
+            jd_mid_source = f"{start_source}+exptime/2"
+        else:
+            jd_mid = jd
+            jd_mid_source = "unshifted_no_exptime"
+            warnings_list.append(
+                "EXPTIME is missing or negative in FITS header; jd_mid falls back to "
+                "unshifted exposure start (jd) and may be off by EXPTIME/2."
+            )
+
+    return jd, jd_mid, jd_mid_source, warnings_list
 
 
 def _extract_metadata(
@@ -310,9 +470,17 @@ def _extract_metadata(
     dec_raw = _first_present(header, ("OBJCTDEC", "DEC"))
     ra_str, dec_str, ra_deg, dec_deg = _parse_coordinates(ra_raw, dec_raw)
 
-    date_obs = _to_str(_first_present(header, ("DATE-OBS", "DATE")))
+    timesys_label, astropy_scale, offset_s, ts_warnings = _resolve_timesys(header)
+    date_obs = _extract_date_obs(header)
     exptime_s = _to_float(_first_present(header, ("EXPTIME", "EXPOSURE")))
-    jd, jd_mid = _compute_jd_and_mid(header, date_obs, exptime_s)
+    jd, jd_mid, jd_mid_source, jd_warnings = _compute_jd_and_mid(
+        header,
+        date_obs,
+        exptime_s,
+        astropy_scale=astropy_scale,
+        offset_s=offset_s,
+    )
+    timing_warnings = tuple([*ts_warnings, *jd_warnings])
 
     tracking_hint = infer_tracking_hint(path, header)
 
@@ -356,6 +524,9 @@ def _extract_metadata(
         has_wcs=_has_celestial_wcs(header),
         tracking_mode=tracking_mode,
         tracking_hint=tracking_hint,
+        timesys=timesys_label,
+        jd_mid_source=jd_mid_source,
+        timing_warnings=timing_warnings,
     )
 
 
@@ -365,6 +536,7 @@ def read_fits_metadata(
     default_focal_length_mm: float | None = 4000.0,
     min_valid_focal_length_mm: float = 50.0,
     tracking_mode: TrackingMode = TrackingMode.AUTO,
+    emit_warnings: bool = True,
 ) -> FitsMetadata:
     """Read FITS header metadata without loading pixel arrays into memory."""
     file_path = Path(path).expanduser().resolve()
@@ -375,7 +547,7 @@ def read_fits_metadata(
         hdu_index = find_image_hdu_index(hdul)
         header = hdul[hdu_index].header.copy()
 
-    return _extract_metadata(
+    meta = _extract_metadata(
         file_path,
         header,
         hdu_index,
@@ -383,6 +555,10 @@ def read_fits_metadata(
         min_valid_focal_length_mm=min_valid_focal_length_mm,
         tracking_mode=tracking_mode,
     )
+    if emit_warnings and meta.timing_warnings:
+        for msg in meta.timing_warnings:
+            py_warnings.warn(msg, UserWarning, stacklevel=2)
+    return meta
 
 
 def load_fits_image(
@@ -392,6 +568,7 @@ def load_fits_image(
     default_focal_length_mm: float | None = 4000.0,
     min_valid_focal_length_mm: float = 50.0,
     tracking_mode: TrackingMode = TrackingMode.AUTO,
+    emit_warnings: bool = True,
 ) -> FitsImage:
     """Load a FITS image array, raw header, and normalized metadata.
 
@@ -424,6 +601,9 @@ def load_fits_image(
         min_valid_focal_length_mm=min_valid_focal_length_mm,
         tracking_mode=tracking_mode,
     )
+    if emit_warnings and metadata.timing_warnings:
+        for msg in metadata.timing_warnings:
+            py_warnings.warn(msg, UserWarning, stacklevel=2)
     return FitsImage(data=data, header=header, metadata=metadata)
 
 

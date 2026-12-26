@@ -12,7 +12,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+import astropy.units as u
 import numpy as np
+from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.wcs import FITSFixedWarning, WCS
 from astropy.wcs.utils import proj_plane_pixel_scales
@@ -25,7 +27,10 @@ from astro_processor.detector import (
     save_detections_json,
 )
 from astro_processor.fits_io import FitsImage, FitsMetadata, TrackingMode
-from astro_processor.streak_detector import detect_nt_star_midpoints
+from astro_processor.streak_detector import (
+    detect_nt_star_midpoints,
+    estimate_expected_streak_length_px,
+)
 
 _NON_WCS_HEADER_KEYS: frozenset[str] = frozenset(
     {
@@ -52,7 +57,7 @@ class WcsSolveResult:
     solved: bool
     wcs: WCS | None
     wcs_header: fits.Header | None
-    method: str  # "xyls", "image", "existing_header", or "failed"
+    method: str  # "xyls_directional", "xyls", "image", "existing_header", or "failed"
     center_ra_deg: float | None
     center_dec_deg: float | None
     pixel_scale_arcsec: float | None
@@ -61,6 +66,10 @@ class WcsSolveResult:
     wcs_header_path: Path | None
     wcs_fits_path: Path | None
     warnings: tuple[str, ...]
+    matched_stars: int | None = None
+    residual_rms_arcsec: float | None = None
+    residual_rms_px: float | None = None
+    tweak_order_used: int | None = None
 
 
 def _resolve_solve_field_binary(binary: str) -> str | None:
@@ -80,6 +89,88 @@ def _has_index_files(index_dir: Path) -> bool:
         if lower.endswith((".fits", ".fit", ".fts")) or lower.startswith("index-"):
             return True
     return False
+
+
+def select_dynamic_tweak_order(configured_order: int, star_count: int | None) -> int:
+    """Cap SIP polynomial distortion order when available star count is low.
+
+    Quadratic (order 2) SIP distortion adds 12 nonlinear terms on top of the 6 linear
+    TAN parameters and overfits severely when solved against < 16 stars.
+    """
+    if configured_order <= 0:
+        return 0
+    if star_count is None:
+        return configured_order
+    if star_count < 10:
+        return 0
+    if star_count < 16:
+        return min(configured_order, 1)
+    if star_count < 30:
+        return min(configured_order, 2)
+    return configured_order
+
+
+def evaluate_corr_quality(
+    corr_path: str | Path,
+    pixel_scale_arcsec: float | None = None,
+) -> tuple[int, float | None, float | None]:
+    """Read an astrometry.net ``.corr`` table and return ``(n_matched, rms_arcsec, rms_px)``."""
+    cpath = Path(corr_path)
+    if not cpath.is_file():
+        return 0, None, None
+
+    with fits.open(cpath) as hdul:
+        if len(hdul) < 2 or hdul[1].data is None:
+            return 0, None, None
+        tbl = hdul[1].data
+        n_matched = int(len(tbl))
+        if n_matched == 0:
+            return 0, None, None
+        col_map = {name.upper(): name for name in (tbl.columns.names or ())}
+
+        rms_px: float | None = None
+        if {"FIELD_X", "FIELD_Y", "INDEX_X", "INDEX_Y"}.issubset(col_map):
+            dx = np.asarray(tbl[col_map["FIELD_X"]], dtype=np.float64) - np.asarray(
+                tbl[col_map["INDEX_X"]], dtype=np.float64
+            )
+            dy = np.asarray(tbl[col_map["FIELD_Y"]], dtype=np.float64) - np.asarray(
+                tbl[col_map["INDEX_Y"]], dtype=np.float64
+            )
+            finite_xy = np.isfinite(dx) & np.isfinite(dy)
+            if np.any(finite_xy):
+                rms_px = float(
+                    np.sqrt(np.mean(dx[finite_xy] ** 2 + dy[finite_xy] ** 2))
+                )
+
+        rms_arcsec: float | None = None
+        if {"FIELD_RA", "FIELD_DEC", "INDEX_RA", "INDEX_DEC"}.issubset(col_map):
+            f_ra = np.asarray(tbl[col_map["FIELD_RA"]], dtype=np.float64)
+            f_dec = np.asarray(tbl[col_map["FIELD_DEC"]], dtype=np.float64)
+            i_ra = np.asarray(tbl[col_map["INDEX_RA"]], dtype=np.float64)
+            i_dec = np.asarray(tbl[col_map["INDEX_DEC"]], dtype=np.float64)
+            finite_sky = (
+                np.isfinite(f_ra)
+                & np.isfinite(f_dec)
+                & np.isfinite(i_ra)
+                & np.isfinite(i_dec)
+            )
+            if np.any(finite_sky):
+                c_field = SkyCoord(
+                    ra=f_ra[finite_sky] * u.deg, dec=f_dec[finite_sky] * u.deg
+                )
+                c_index = SkyCoord(
+                    ra=i_ra[finite_sky] * u.deg, dec=i_dec[finite_sky] * u.deg
+                )
+                sep_arcsec = np.asarray(c_field.separation(c_index).arcsec, dtype=np.float64)
+                rms_arcsec = float(np.sqrt(np.mean(sep_arcsec**2)))
+        elif (
+            rms_px is not None
+            and pixel_scale_arcsec is not None
+            and pixel_scale_arcsec > 0.0
+        ):
+            rms_arcsec = float(rms_px * pixel_scale_arcsec)
+
+    return n_matched, rms_arcsec, rms_px
 
 
 def write_xy_flux_xyls(
@@ -113,16 +204,44 @@ def write_stars_xyls(
     *,
     max_stars: int = 120,
     include_unknown: bool = False,
+    exclude_near_edge: bool = True,
+    exclude_saturated: bool = False,
+    image_width: int | None = None,
+    image_height: int | None = None,
+    edge_margin_x_px: float = 0.0,
+    edge_margin_y_px: float = 0.0,
 ) -> int:
-    """Write detected star positions to a 1-based FITS XYLS table for solve-field.
+    """Write detected interior star positions to a 1-based FITS XYLS table for solve-field.
 
     SEP coordinates are 0-based (bottom-left pixel center = 0, 0), whereas
     FITS / astrometry.net XYLS expects 1-based coordinates (center = 1, 1).
-    In NT (No Tracking) frames, each star streak's centroid corresponds to the
-    exact midpoint of the exposure (``jd_mid``).
+    In NT (No Tracking) frames, each interior star streak's centroid corresponds
+    to the exact midpoint of the exposure (``jd_mid``); border-clipped streaks are
+    excluded via ``exclude_near_edge`` and ``edge_margin_{x,y}_px``.
     """
     allowed = {"star", "unknown"} if include_unknown else {"star"}
-    stars = [d for d in detections if d.object_class in allowed]
+    stars: list[Detection] = []
+    for det in detections:
+        if det.object_class not in allowed:
+            continue
+        if exclude_near_edge and det.near_edge:
+            continue
+        if exclude_saturated and det.is_saturated:
+            continue
+        if (
+            image_width is not None
+            and image_height is not None
+            and (edge_margin_x_px > 0.0 or edge_margin_y_px > 0.0)
+        ):
+            if (
+                det.x < edge_margin_x_px
+                or det.x > (image_width - 1 - edge_margin_x_px)
+                or det.y < edge_margin_y_px
+                or det.y > (image_height - 1 - edge_margin_y_px)
+            ):
+                continue
+        stars.append(det)
+
     stars.sort(key=lambda d: d.flux, reverse=True)
     if max_stars > 0:
         stars = stars[:max_stars]
@@ -147,8 +266,11 @@ def build_solve_field_command(
     wcs_path: Path,
     solved_path: Path,
     mode: str,
+    corr_path: Path | None = None,
+    star_count: int | None = None,
 ) -> list[str]:
     """Construct a fast, self-contained solve-field CLI invocation."""
+    corr_arg = str(corr_path) if corr_path is not None else "none"
     cmd: list[str] = [
         binary_path,
         "--config",
@@ -166,7 +288,7 @@ def build_solve_field_command(
         "--new-fits",
         "none",
         "--corr",
-        "none",
+        corr_arg,
         "--match",
         "none",
         "--rdls",
@@ -175,8 +297,9 @@ def build_solve_field_command(
         "none",
     ]
 
-    if astrometry_cfg.tweak_order > 0:
-        cmd.extend(["--tweak-order", str(astrometry_cfg.tweak_order)])
+    effective_tweak = select_dynamic_tweak_order(astrometry_cfg.tweak_order, star_count)
+    if effective_tweak > 0:
+        cmd.extend(["--tweak-order", str(effective_tweak)])
     else:
         cmd.append("--no-tweak")
 
@@ -270,6 +393,158 @@ def extract_wcs_metrics(
     return center_ra, center_dec, pixel_scale_arcsec, rotation_deg
 
 
+def _validate_existing_header_wcs(
+    fits_image: FitsImage,
+    existing_wcs: WCS,
+    detection_result: FrameDetectionResult | None,
+) -> tuple[bool, str | None, list[str]]:
+    """Verify that a pre-existing FITS header WCS is complete, dimension-matched, and sane.
+
+    Returns ``(is_valid, rejection_reason, advisory_warnings)``.
+    """
+    hdr = fits_image.header
+    meta = fits_image.metadata
+    advisories: list[str] = []
+
+    for flag_key in ("WCSVALID", "PLTSOLVD"):
+        if flag_key in hdr and hdr[flag_key] is False:
+            return False, f"FITS header marks {flag_key}=False (unsolved mount WCS).", advisories
+
+    missing_keys = [k for k in ("CTYPE1", "CTYPE2", "CRPIX1", "CRPIX2") if k not in hdr]
+    if missing_keys:
+        return (
+            False,
+            f"Existing header WCS is incomplete (missing {', '.join(missing_keys)}).",
+            advisories,
+        )
+
+    if "IMAGEW" in hdr and meta.width > 0:
+        try:
+            img_w = int(round(float(hdr["IMAGEW"])))
+            if img_w != meta.width:
+                return (
+                    False,
+                    f"Existing WCS IMAGEW ({img_w}) does not match frame width ({meta.width}).",
+                    advisories,
+                )
+        except (TypeError, ValueError):
+            pass
+
+    if "IMAGEH" in hdr and meta.height > 0:
+        try:
+            img_h = int(round(float(hdr["IMAGEH"])))
+            if img_h != meta.height:
+                return (
+                    False,
+                    f"Existing WCS IMAGEH ({img_h}) does not match frame height ({meta.height}).",
+                    advisories,
+                )
+        except (TypeError, ValueError):
+            pass
+
+    if meta.width > 0 and meta.height > 0:
+        try:
+            crpix1 = float(hdr["CRPIX1"])
+            crpix2 = float(hdr["CRPIX2"])
+            if (
+                not np.isfinite(crpix1)
+                or not np.isfinite(crpix2)
+                or crpix1 < -0.5 * meta.width
+                or crpix1 > 1.5 * meta.width
+                or crpix2 < -0.5 * meta.height
+                or crpix2 > 1.5 * meta.height
+            ):
+                return (
+                    False,
+                    f"Existing WCS CRPIX=({crpix1:.1f}, {crpix2:.1f}) lies far outside "
+                    f"{meta.width}x{meta.height} image bounds.",
+                    advisories,
+                )
+        except (TypeError, ValueError):
+            return False, "Existing WCS CRPIX1/CRPIX2 values are non-numeric.", advisories
+
+    cra, cdec, pscale, _ = extract_wcs_metrics(existing_wcs, meta.width, meta.height)
+    if (
+        cra is None
+        or cdec is None
+        or pscale is None
+        or not np.isfinite(pscale)
+        or pscale <= 0.0
+    ):
+        return False, "Existing header WCS has degenerate or non-positive pixel scale.", advisories
+
+    if (
+        meta.estimated_pixel_scale_arcsec is not None
+        and meta.estimated_pixel_scale_arcsec > 0.0
+        and not meta.focal_length_is_fallback
+    ):
+        ratio = pscale / meta.estimated_pixel_scale_arcsec
+        if ratio < 0.5 or ratio > 2.0:
+            return (
+                False,
+                f"Existing WCS pixel scale ({pscale:.3f}\"/px) disagrees with optical "
+                f"pixel scale ({meta.estimated_pixel_scale_arcsec:.3f}\"/px).",
+                advisories,
+            )
+
+    is_nt = (
+        detection_result is not None
+        and detection_result.tracking_mode_detected == TrackingMode.NO_TRACKING
+    ) or (
+        detection_result is None
+        and meta.tracking_hint.mode == TrackingMode.NO_TRACKING
+    )
+    if is_nt:
+        history_text = " ".join(str(x) for x in hdr.get("HISTORY", ()))
+        has_midpoint_provenance = "astro_processor" in history_text or any(
+            k in hdr for k in ("DATE-AVG", "MJD-AVG", "JD-MID", "JD_MID", "WCS_EPOCH")
+        )
+        if not has_midpoint_provenance:
+            advisories.append(
+                f"Pre-existing header WCS on NT frame {meta.path.name} has unverified "
+                "exposure epoch (start vs jd_mid); pass force_resolve=True to re-solve on "
+                "streak midpoints."
+            )
+
+    return True, None, advisories
+
+
+def _estimate_nt_fallback_margins(
+    meta: FitsMetadata,
+    detection_result: FrameDetectionResult,
+    extra_margin_px: float,
+) -> tuple[float, float]:
+    """Compute (edge_margin_x_px, edge_margin_y_px) to reject clipped NT streaks in fallback XYLS."""
+    expected_len = estimate_expected_streak_length_px(meta)
+    if expected_len is None:
+        star_as = [
+            d.a
+            for d in detection_result.detections
+            if d.object_class == "star" and d.a > 1.5
+        ]
+        expected_len = (
+            float(max(5.0, math.sqrt(12.0) * float(np.median(star_as))))
+            if star_as
+            else 25.0
+        )
+    if meta.width > 0 and meta.height > 0:
+        expected_len = float(
+            min(expected_len, max(5.0, 0.4 * min(meta.width, meta.height)))
+        )
+    angle_deg = (
+        float(detection_result.dominant_streak_angle_deg)
+        if detection_result.dominant_streak_angle_deg is not None
+        else 0.0
+    )
+    angle_rad = math.radians(angle_deg)
+    margin_x = abs(0.5 * expected_len * math.cos(angle_rad)) + float(extra_margin_px)
+    margin_y = max(
+        6.0,
+        abs(0.5 * expected_len * math.sin(angle_rad)) + float(extra_margin_px),
+    )
+    return margin_x, margin_y
+
+
 def merge_wcs_into_header(
     base_header: fits.Header,
     wcs_header: fits.Header,
@@ -356,8 +631,8 @@ def solve_wcs(
 
     Prefers fast XYLS star-list solving when ``detection_result`` provides enough
     detected stars (essential for NT frames where stars are elongated streaks),
-    and optionally falls back to direct FITS image solving. Never raises on
-    missing binaries, empty index directories, or unsolvable frames.
+    validates solutions via ``.corr`` residuals and geometric checks, and avoids
+    unsafe raw ``image2xy`` fallback on confirmed NT frames by default.
     """
     t0 = time.monotonic()
     meta = fits_image.metadata
@@ -387,35 +662,48 @@ def solve_wcs(
             warnings=tuple(warnings_list),
         )
 
-    # Reuse existing WCS in FITS header unless caller forces a fresh solve
+    # Validate and reuse existing WCS in FITS header unless caller forces a fresh solve
     if meta.has_wcs and not force_resolve:
         try:
-            existing_wcs = WCS(fits_image.header)
+            with py_warnings.catch_warnings():
+                py_warnings.simplefilter("ignore", FITSFixedWarning)
+                existing_wcs = WCS(fits_image.header)
             if existing_wcs.has_celestial:
-                wcs_hdr = existing_wcs.to_header(relax=True)
-                cra, cdec, pscale, rot = extract_wcs_metrics(
-                    existing_wcs, meta.width, meta.height
+                valid_hdr_wcs, reject_reason, advisories = _validate_existing_header_wcs(
+                    fits_image, existing_wcs, detection_result
                 )
-                hdr_path, fits_path = _persist_wcs_outputs(
-                    fits_image,
-                    wcs_hdr,
-                    output_dir=out_root,
-                    save_wcs_header=persist_header,
-                    save_wcs_fits=persist_fits,
-                )
-                return WcsSolveResult(
-                    solved=True,
-                    wcs=existing_wcs,
-                    wcs_header=wcs_hdr,
-                    method="existing_header",
-                    center_ra_deg=cra,
-                    center_dec_deg=cdec,
-                    pixel_scale_arcsec=pscale,
-                    rotation_deg=rot,
-                    solve_time_s=round(time.monotonic() - t0, 3),
-                    wcs_header_path=hdr_path,
-                    wcs_fits_path=fits_path,
-                    warnings=(),
+                if valid_hdr_wcs:
+                    warnings_list.extend(advisories)
+                    if emit_warnings and warnings_list:
+                        for msg in warnings_list:
+                            py_warnings.warn(msg, UserWarning, stacklevel=2)
+                    wcs_hdr = existing_wcs.to_header(relax=True)
+                    cra, cdec, pscale, rot = extract_wcs_metrics(
+                        existing_wcs, meta.width, meta.height
+                    )
+                    hdr_path, fits_path = _persist_wcs_outputs(
+                        fits_image,
+                        wcs_hdr,
+                        output_dir=out_root,
+                        save_wcs_header=persist_header,
+                        save_wcs_fits=persist_fits,
+                    )
+                    return WcsSolveResult(
+                        solved=True,
+                        wcs=existing_wcs,
+                        wcs_header=wcs_hdr,
+                        method="existing_header",
+                        center_ra_deg=cra,
+                        center_dec_deg=cdec,
+                        pixel_scale_arcsec=pscale,
+                        rotation_deg=rot,
+                        solve_time_s=round(time.monotonic() - t0, 3),
+                        wcs_header_path=hdr_path,
+                        wcs_fits_path=fits_path,
+                        warnings=tuple(warnings_list),
+                    )
+                warnings_list.append(
+                    f"{reject_reason} Attempting fresh astrometry.net solve."
                 )
         except Exception as exc:
             warnings_list.append(
@@ -436,6 +724,11 @@ def solve_wcs(
             "skipping WCS solve."
         )
 
+    is_nt_detected = (
+        detection_result is not None
+        and detection_result.tracking_mode_detected == TrackingMode.NO_TRACKING
+    )
+
     with tempfile.TemporaryDirectory(prefix="astro_wcs_") as tmp:
         tmp_dir = Path(tmp)
         tmp_cfg = tmp_dir / "astrometry.cfg"
@@ -444,13 +737,13 @@ def solve_wcs(
             encoding="utf-8",
         )
 
-        # Each attempt is (method_label, cli_mode, input_path)
-        attempts: list[tuple[str, str, Path]] = []
+        # Each attempt is (method_label, cli_mode, input_path, star_count_or_none)
+        attempts: list[tuple[str, str, Path, int | None]] = []
+        nt_margin_x = 0.0
+        nt_margin_y = 0.0
+
         if detection_result is not None:
-            if (
-                detection_result.tracking_mode_detected == TrackingMode.NO_TRACKING
-                and cfg.use_directional_nt_stars
-            ):
+            if is_nt_detected and cfg.use_directional_nt_stars:
                 mf_res = detect_nt_star_midpoints(
                     fits_image,
                     detection_result,
@@ -458,15 +751,21 @@ def solve_wcs(
                     edge_margin_extra_px=cfg.nt_edge_margin_extra_px,
                     max_stars=cfg.max_stars_for_xyls,
                 )
+                nt_margin_x = mf_res.edge_margin_x_px
+                nt_margin_y = mf_res.edge_margin_y_px
                 if len(mf_res.stars) >= cfg.min_stars_for_xyls:
                     nt_xyls_path = tmp_dir / "stars_nt_directional.xyls"
-                    write_xy_flux_xyls(
+                    n_dir = write_xy_flux_xyls(
                         [s.x for s in mf_res.stars],
                         [s.y for s in mf_res.stars],
                         [s.peak for s in mf_res.stars],
                         nt_xyls_path,
                     )
-                    attempts.append(("xyls_directional", "xyls", nt_xyls_path))
+                    attempts.append(("xyls_directional", "xyls", nt_xyls_path, n_dir))
+            elif is_nt_detected:
+                nt_margin_x, nt_margin_y = _estimate_nt_fallback_margins(
+                    meta, detection_result, cfg.nt_edge_margin_extra_px
+                )
 
             xyls_path = tmp_dir / "stars.xyls"
             n_stars = write_stars_xyls(
@@ -474,17 +773,30 @@ def solve_wcs(
                 xyls_path,
                 max_stars=cfg.max_stars_for_xyls,
                 include_unknown=(detection_result.tracking_mode_detected is None),
+                exclude_near_edge=True,
+                image_width=meta.width if is_nt_detected else None,
+                image_height=meta.height if is_nt_detected else None,
+                edge_margin_x_px=nt_margin_x if is_nt_detected else 0.0,
+                edge_margin_y_px=nt_margin_y if is_nt_detected else 0.0,
             )
             if n_stars >= cfg.min_stars_for_xyls:
-                attempts.append(("xyls", "xyls", xyls_path))
+                attempts.append(("xyls", "xyls", xyls_path, n_stars))
             elif not attempts:
                 warnings_list.append(
-                    f"Only {n_stars} star(s) available for XYLS mode "
-                    f"(minimum {cfg.min_stars_for_xyls}); falling back to image solve."
+                    f"Only {n_stars} interior star(s) available for XYLS mode "
+                    f"(minimum {cfg.min_stars_for_xyls})."
                 )
 
-        if not attempts or allow_image_fallback:
-            # Always provide a clean FITS image path (write in-memory array if file missing)
+        can_use_image_fallback = allow_image_fallback and (
+            not is_nt_detected or cfg.allow_nt_image_fallback
+        )
+        if is_nt_detected and allow_image_fallback and not cfg.allow_nt_image_fallback:
+            if not attempts:
+                warnings_list.append(
+                    "Skipping direct image-mode WCS fallback on NT streaked frame "
+                    "(raw image2xy locks onto streak endpoints; set allow_nt_image_fallback=True to override)."
+                )
+        elif not attempts or can_use_image_fallback:
             if meta.path.is_file():
                 img_input = meta.path
             else:
@@ -493,12 +805,15 @@ def solve_wcs(
                     data=np.asarray(fits_image.data, dtype=np.float32),
                     header=fits_image.header,
                 ).writeto(img_input, overwrite=True)
-            attempts.append(("image", "image", img_input))
+            attempts.append(("image", "image", img_input, None))
 
-        for method_label, cli_mode, input_path in attempts:
+        for method_label, cli_mode, input_path, star_count in attempts:
             out_prefix = f"solve_{method_label}"
             wcs_path = tmp_dir / f"{out_prefix}.wcs"
             solved_path = tmp_dir / f"{out_prefix}.solved"
+            corr_path = tmp_dir / f"{out_prefix}.corr"
+            tweak_used = select_dynamic_tweak_order(cfg.tweak_order, star_count)
+
             cmd = build_solve_field_command(
                 input_path,
                 binary_path=binary_path,
@@ -510,6 +825,8 @@ def solve_wcs(
                 wcs_path=wcs_path,
                 solved_path=solved_path,
                 mode=cli_mode,
+                corr_path=corr_path,
+                star_count=star_count,
             )
             ok, diag = _run_solve_field(cmd, timeout_s=cfg.timeout_s)
             if ok and wcs_path.is_file():
@@ -529,6 +846,83 @@ def solve_wcs(
                 cra, cdec, pscale, rot = extract_wcs_metrics(
                     wcs_obj, meta.width, meta.height
                 )
+
+                # Geometric sanity checks on solved pixel scale and pointing cone
+                if pscale is None or not np.isfinite(pscale) or pscale <= 0.0:
+                    warnings_list.append(
+                        f"WCS QA rejected ({method_label}): invalid solved pixel scale ({pscale})."
+                    )
+                    continue
+
+                if (
+                    meta.estimated_pixel_scale_arcsec is not None
+                    and meta.estimated_pixel_scale_arcsec > 0.0
+                    and cfg.scale_tolerance_pct > 0.0
+                ):
+                    tol = cfg.scale_tolerance_pct / 100.0
+                    s_low = max(0.01, meta.estimated_pixel_scale_arcsec * (1.0 - tol)) * 0.85
+                    s_high = meta.estimated_pixel_scale_arcsec * (1.0 + tol) * 1.15
+                    if pscale < s_low or pscale > s_high:
+                        warnings_list.append(
+                            f"WCS QA rejected ({method_label}): solved pixel scale "
+                            f"({pscale:.3f}\"/px) outside expected window "
+                            f"[{s_low:.3f}, {s_high:.3f}]\"/px."
+                        )
+                        continue
+
+                if (
+                    meta.ra_deg is not None
+                    and meta.dec_deg is not None
+                    and cfg.search_radius_deg > 0.0
+                    and cra is not None
+                    and cdec is not None
+                ):
+                    c_nom = SkyCoord(ra=meta.ra_deg * u.deg, dec=meta.dec_deg * u.deg)
+                    c_sol = SkyCoord(ra=cra * u.deg, dec=cdec * u.deg)
+                    fov_rad_deg = (
+                        0.5 * math.hypot(meta.width, meta.height) * pscale / 3600.0
+                    )
+                    max_sep_deg = cfg.search_radius_deg + fov_rad_deg + 0.5
+                    sep_deg = float(c_nom.separation(c_sol).deg)
+                    if sep_deg > max_sep_deg:
+                        warnings_list.append(
+                            f"WCS QA rejected ({method_label}): solved center is "
+                            f"{sep_deg:.2f} deg from nominal pointing "
+                            f"(max allowed {max_sep_deg:.2f} deg)."
+                        )
+                        continue
+
+                matched_stars: int | None = None
+                rms_arcsec: float | None = None
+                rms_px: float | None = None
+                if corr_path.is_file():
+                    try:
+                        matched_stars, rms_arcsec, rms_px = evaluate_corr_quality(
+                            corr_path, pixel_scale_arcsec=pscale
+                        )
+                    except Exception as exc:
+                        warnings_list.append(
+                            f"Could not parse .corr table for ({method_label}): {exc}"
+                        )
+                    else:
+                        if cfg.min_matched_stars > 0 and matched_stars < cfg.min_matched_stars:
+                            warnings_list.append(
+                                f"WCS QA rejected ({method_label}): only {matched_stars} "
+                                f"matched star(s) in .corr (minimum {cfg.min_matched_stars})."
+                            )
+                            continue
+                        if (
+                            rms_arcsec is not None
+                            and cfg.max_residual_rms_arcsec > 0.0
+                            and rms_arcsec > cfg.max_residual_rms_arcsec
+                        ):
+                            warnings_list.append(
+                                f"WCS QA rejected ({method_label}): astrometric residual RMS "
+                                f"{rms_arcsec:.2f}\" exceeds max_residual_rms_arcsec "
+                                f"({cfg.max_residual_rms_arcsec:.2f}\")."
+                            )
+                            continue
+
                 hdr_path, fits_path = _persist_wcs_outputs(
                     fits_image,
                     wcs_header,
@@ -552,6 +946,14 @@ def solve_wcs(
                     wcs_header_path=hdr_path,
                     wcs_fits_path=fits_path,
                     warnings=tuple(warnings_list),
+                    matched_stars=matched_stars,
+                    residual_rms_arcsec=(
+                        round(rms_arcsec, 4) if rms_arcsec is not None else None
+                    ),
+                    residual_rms_px=(
+                        round(rms_px, 4) if rms_px is not None else None
+                    ),
+                    tweak_order_used=tweak_used,
                 )
 
             if diag:

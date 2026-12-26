@@ -36,6 +36,11 @@ astrometry:
   nt_edge_margin_extra_px: 4.0
   # Downsample factor for direct FITS image fallback mode
   downsample: 2
+  # WCS solution quality verification against astrometry.net .corr correspondences
+  min_matched_stars: 5
+  max_residual_rms_arcsec: 5.0
+  # Skip raw image2xy fallback on confirmed NT streaked frames to prevent endpoint lock
+  allow_nt_image_fallback: false
   # Optional saving of solved .wcs header or WCS-annotated _wcs.fit
   save_wcs_header: false
   save_wcs_fits: false
@@ -84,6 +89,11 @@ detection:
   nt_min_streak_fraction: 0.35
   # Minimum real sources needed for a confident AUTO tracking-mode decision
   min_sources_for_auto: 3
+  # Extra border buffer (px) when flagging truncated / near-edge detections
+  edge_margin_px: 5.0
+  # Optional explicit saturation ceiling (ADU); null infers from header SATURATE or default_saturation_adu
+  saturation_adu: null
+  default_saturation_adu: 62000.0
 
 fits:
   extensions:

@@ -249,3 +249,48 @@ def test_calibrated_vs_raw_thresh_selection_and_override(tmp_path: Path) -> None
     assert override_res.thresh_sigma_used == pytest.approx(4.2)
     assert override_res.to_dict()["thresh_sigma_used"] == pytest.approx(4.2)
 
+
+def test_nan_inf_masking_and_edge_saturation_flags(tmp_path: Path) -> None:
+    img = _make_background((256, 256), seed=9)
+    # 5 clean interior round stars + 1 saturated round star peaking at 65535 ADU
+    for cx, cy in [(60, 60), (190, 65), (65, 190), (190, 195), (128, 80)]:
+        _add_gaussian_point(img, cx, cy, amp=1100.0, sigma=1.7)
+    _add_gaussian_point(img, 128.0, 180.0, amp=65000.0, sigma=2.0)
+    img = np.clip(img, 0.0, 65535.0)
+
+    # 1 edge-clipped TO target streak right against the right border (x ~ 247)
+    _add_horizontal_streak(img, 248.0, 130.0, length=28.0, amp=900.0)
+
+    # Inject NaN and +/-Inf defective pixels and a dead NaN patch
+    img[15:18, 15:18] = np.nan
+    img[100, 30] = np.inf
+    img[220, 220] = -np.inf
+
+    fits_path = _write_synthetic_frame(
+        tmp_path / "edge_sat_TO.fit",
+        img,
+        header_cards={"TIMESYS": "TAI", "SATURATE": 64000.0},
+    )
+    loaded = load_fits_image(fits_path)
+    res = detect_sources(loaded, config=DetectionConfig(), emit_warnings=False)
+
+    assert res.nonfinite_pixel_count == 11
+    assert res.tracking_mode_detected == TrackingMode.TRACKING_ON
+    assert all(d.timesys == "TAI" for d in res.detections)
+
+    # Clipped target streak near x~248 must be flagged near_edge=True
+    targets = [d for d in res.detections if d.object_class == "target"]
+    assert len(targets) == 1
+    assert targets[0].near_edge is True
+    assert targets[0].edge_distance_px is not None and targets[0].edge_distance_px < 15.0
+
+    # Interior stars must have near_edge=False, and only the 65535 ADU star has is_saturated=True
+    stars = [d for d in res.detections if d.object_class == "star"]
+    assert len(stars) == 6
+    assert all(d.near_edge is False for d in stars)
+    sat_stars = [d for d in stars if d.is_saturated]
+    unsat_stars = [d for d in stars if not d.is_saturated]
+    assert len(sat_stars) == 1
+    assert len(unsat_stars) == 5
+    assert sat_stars[0].y == pytest.approx(180.0, abs=1.0)
+

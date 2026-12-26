@@ -405,3 +405,224 @@ open(args[args.index("--solved") + 1], "wb").write(b"1")
     assert wcs_res.solved is True
     assert wcs_res.method == "xyls_directional"
 
+
+def _write_corr_fits(
+    path: Path,
+    field_ras: list[float],
+    field_decs: list[float],
+    index_ras: list[float],
+    index_decs: list[float],
+) -> Path:
+    cols = [
+        fits.Column(name="field_ra", format="D", array=np.array(field_ras, dtype=np.float64)),
+        fits.Column(name="field_dec", format="D", array=np.array(field_decs, dtype=np.float64)),
+        fits.Column(name="index_ra", format="D", array=np.array(index_ras, dtype=np.float64)),
+        fits.Column(name="index_dec", format="D", array=np.array(index_decs, dtype=np.float64)),
+    ]
+    fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU.from_columns(cols)]).writeto(
+        path, overwrite=True
+    )
+    return path
+
+
+def test_dynamic_tweak_order_and_corr_rms_and_matched_star_qa(tmp_path: Path) -> None:
+    from astro_processor.wcs_solver import select_dynamic_tweak_order
+
+    assert select_dynamic_tweak_order(2, 6) == 0
+    assert select_dynamic_tweak_order(2, 12) == 1
+    assert select_dynamic_tweak_order(2, 20) == 2
+
+    fits_img = _make_fits_image(tmp_path / "T3A4A-005TO.fit")
+    cfg = AstrometryConfig(index_dir=tmp_path / "indexes", tweak_order=2)
+    corr_out = tmp_path / "solve.corr"
+
+    cmd_6 = build_solve_field_command(
+        tmp_path / "stars.xyls",
+        binary_path="/usr/bin/solve-field",
+        astrometry_cfg=cfg,
+        metadata=fits_img.metadata,
+        config_file=tmp_path / "astrometry.cfg",
+        out_dir=tmp_path,
+        out_prefix="solve",
+        wcs_path=tmp_path / "solve.wcs",
+        solved_path=tmp_path / "solve.solved",
+        mode="xyls",
+        corr_path=corr_out,
+        star_count=6,
+    )
+    assert "--no-tweak" in cmd_6
+    assert "--tweak-order" not in cmd_6
+    assert cmd_6[cmd_6.index("--corr") + 1] == str(corr_out)
+
+    # Prepare good WCS template + two .corr templates (one high-RMS bad solve, one tight good solve)
+    known_wcs = _make_known_wcs(
+        crval_ra=266.104, crval_dec=-6.208, crpix_x=512.5, crpix_y=512.5, scale_arcsec=1.392
+    )
+    tpl_wcs = tmp_path / "tpl.wcs"
+    fits.PrimaryHDU(header=known_wcs.to_header()).writeto(tpl_wcs, overwrite=True)
+
+    base_ras = [266.05 + 0.02 * i for i in range(7)]
+    base_decs = [-6.25 + 0.015 * i for i in range(7)]
+    bad_corr = _write_corr_fits(
+        tmp_path / "bad.corr",
+        base_ras,
+        [d + 15.0 / 3600.0 for d in base_decs],  # 15" residual > 5" limit
+        base_ras,
+        base_decs,
+    )
+    good_corr = _write_corr_fits(
+        tmp_path / "good.corr",
+        base_ras,
+        [d + 0.45 / 3600.0 for d in base_decs],  # 0.45" residual <= 5" limit
+        base_ras,
+        base_decs,
+    )
+
+    idx_dir = tmp_path / "indexes"
+    idx_dir.mkdir()
+    (idx_dir / "index-4206.fits").write_bytes(b"dummy")
+
+    dets = [
+        _make_detection(
+            f"DET_{i+1:04d}", x=120.0 + i * 110.0, y=140.0 + i * 95.0, flux=40000.0 - i * 500.0
+        )
+        for i in range(7)
+    ]
+    det_res = _make_frame_result(fits_img, dets)
+
+    def _make_mock(corr_template: Path, name: str) -> Path:
+        script = tmp_path / name
+        script.write_text(
+            f"""#!/usr/bin/env python3
+import shutil, sys
+args = sys.argv[1:]
+shutil.copyfile({str(tpl_wcs)!r}, args[args.index("--wcs") + 1])
+shutil.copyfile({str(corr_template)!r}, args[args.index("--corr") + 1])
+open(args[args.index("--solved") + 1], "wb").write(b"1")
+""",
+            encoding="utf-8",
+        )
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        return script
+
+    bad_cfg = AstrometryConfig(
+        index_dir=idx_dir,
+        solve_field_bin=str(_make_mock(bad_corr, "mock-bad")),
+        max_residual_rms_arcsec=5.0,
+        min_matched_stars=5,
+    )
+    res_bad = solve_wcs(
+        fits_img,
+        detection_result=det_res,
+        astrometry_config=bad_cfg,
+        allow_image_fallback=False,
+        emit_warnings=False,
+    )
+    assert res_bad.solved is False
+    assert any("exceeds max_residual_rms_arcsec" in w for w in res_bad.warnings)
+
+    good_cfg = AstrometryConfig(
+        index_dir=idx_dir,
+        solve_field_bin=str(_make_mock(good_corr, "mock-good")),
+        max_residual_rms_arcsec=5.0,
+        min_matched_stars=5,
+    )
+    res_good = solve_wcs(
+        fits_img,
+        detection_result=det_res,
+        astrometry_config=good_cfg,
+        allow_image_fallback=False,
+        emit_warnings=False,
+    )
+    assert res_good.solved is True
+    assert res_good.matched_stars == 7
+    assert res_good.residual_rms_arcsec == pytest.approx(0.45, abs=0.05)
+    assert res_good.tweak_order_used == 0  # 7 stars < 10 -> dynamic --no-tweak
+
+
+def test_nt_fallback_xyls_excludes_edge_streaks_and_skips_raw_image_fallback(
+    tmp_path: Path,
+) -> None:
+    fits_nt = _make_fits_image(tmp_path / "T3A4A-005NT.fit")
+    # 4 interior stars + 4 edge-clipped stars (total 8, but only 4 valid interior < min 6!)
+    interior_stars = [
+        _make_detection(f"DET_000{i+1}", x=200.0 + i * 100.0, y=300.0, flux=10000.0)
+        for i in range(4)
+    ]
+    clipped_stars = [
+        _make_detection("DET_0005", x=10.0, y=300.0, flux=50000.0),
+        _make_detection("DET_0006", x=1015.0, y=400.0, flux=45000.0),
+        _make_detection("DET_0007", x=500.0, y=3.0, flux=42000.0),
+        _make_detection("DET_0008", x=500.0, y=1021.0, flux=41000.0),
+    ]
+    xyls_out = tmp_path / "filtered.xyls"
+    kept = write_stars_xyls(
+        [*interior_stars, *clipped_stars],
+        xyls_out,
+        image_width=1024,
+        image_height=1024,
+        edge_margin_x_px=31.0,
+        edge_margin_y_px=8.0,
+    )
+    assert kept == 4
+
+    idx_dir = tmp_path / "indexes"
+    idx_dir.mkdir()
+    (idx_dir / "index-4206.fits").write_bytes(b"dummy")
+    sentinel = tmp_path / "called.txt"
+    mock_bin = tmp_path / "mock-never-called"
+    mock_bin.write_text(
+        f"#!/usr/bin/env python3\nimport pathlib\npathlib.Path({str(sentinel)!r}).write_text('called')\n",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
+
+    det_res = _make_frame_result(fits_nt, [*interior_stars, *clipped_stars])
+    cfg = AstrometryConfig(
+        index_dir=idx_dir,
+        solve_field_bin=str(mock_bin),
+        use_directional_nt_stars=False,
+        min_stars_for_xyls=6,
+    )
+    res = solve_wcs(fits_nt, detection_result=det_res, astrometry_config=cfg, emit_warnings=False)
+    assert res.solved is False
+    assert not sentinel.exists()
+    assert any("Skipping direct image-mode WCS fallback on NT" in w for w in res.warnings)
+
+
+def test_existing_header_wcs_rejects_dimension_or_scale_mismatch_and_warns_on_nt_epoch(
+    tmp_path: Path,
+) -> None:
+    known_wcs = _make_known_wcs(crval_ra=266.104, crval_dec=-6.208, scale_arcsec=1.392)
+    base_wcs_cards = dict(known_wcs.to_header().items())
+
+    # 1. Stale IMAGEW=2048 on a 1024x1024 binned frame must NOT be trusted as existing_header
+    bad_dim_cards = {**base_wcs_cards, "IMAGEW": 2048, "IMAGEH": 2048}
+    fits_bad_dim = _make_fits_image(tmp_path / "binned_mismatch.fit", extra_header=bad_dim_cards)
+    no_bin_cfg = AstrometryConfig(
+        index_dir=tmp_path / "no_idx",
+        solve_field_bin="nonexistent-solve-field",
+    )
+    res_dim = solve_wcs(fits_bad_dim, astrometry_config=no_bin_cfg, emit_warnings=False)
+    assert res_dim.solved is False
+    assert any("IMAGEW (2048) does not match frame width (1024)" in w for w in res_dim.warnings)
+
+    # 2. Dummy mount WCS with wildly wrong pixel scale (30"/px vs optical 1.39"/px) is rejected
+    bogus_wcs = _make_known_wcs(scale_arcsec=30.0)
+    fits_bad_scale = _make_fits_image(
+        tmp_path / "mount_dummy.fit", extra_header=dict(bogus_wcs.to_header().items())
+    )
+    res_scale = solve_wcs(fits_bad_scale, astrometry_config=no_bin_cfg, emit_warnings=False)
+    assert res_scale.solved is False
+    assert any("disagrees with optical pixel scale" in w for w in res_scale.warnings)
+
+    # 3. Valid existing WCS on an NT frame without midpoint provenance emits epoch warning
+    fits_nt_wcs = _make_fits_image(
+        tmp_path / "T3A4A-005NT.fit", extra_header=base_wcs_cards
+    )
+    with pytest.warns(UserWarning, match="unverified exposure epoch"):
+        res_nt = solve_wcs(fits_nt_wcs)
+    assert res_nt.solved is True
+    assert res_nt.method == "existing_header"
+    assert any("unverified exposure epoch" in w for w in res_nt.warnings)
+
