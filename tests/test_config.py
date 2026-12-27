@@ -13,6 +13,9 @@ def _clear_astro_env(monkeypatch) -> None:
         "ASTRO_CALIBRATION_DIR",
         "ASTRO_CALIBRATED_DIR",
         "ASTRO_PROCESSED_DIR",
+        "ASTRO_CATALOGS_DIR",
+        "ASTRO_CATALOG_PATH",
+        "ASTRO_SITE_ELEVATION_M",
         "ASTROMETRY_INDEX_DIR",
         "ASTROMETRY_SOLVE_FIELD_BIN",
         "ASTRO_DEFAULT_FOCAL_LENGTH_MM",
@@ -37,6 +40,13 @@ def test_default_config_uses_relative_project_paths(monkeypatch) -> None:
     assert cfg.paths.detections_dir == (root / "data" / "processed" / "detections").resolve()
     assert cfg.paths.previews_dir == (root / "data" / "processed" / "previews").resolve()
     assert cfg.paths.wcs_dir == (root / "data" / "processed" / "wcs").resolve()
+    assert cfg.paths.tracks_dir == (root / "data" / "processed" / "tracks").resolve()
+    assert cfg.paths.catalogs_dir == (root / "data" / "catalogs").resolve()
+    assert cfg.observer.default_elevation_m == 1050.0
+    assert cfg.tracking.max_missed_frames == 2
+    assert cfg.tracking.track_id_prefix == "TRK"
+    assert cfg.catalog_matching.catalog_path is None
+    assert cfg.catalog_matching.prefer_sp_over_tle is True
     assert cfg.astrometry.index_dir == (root / "data" / "astrometry_indexes").resolve()
     assert cfg.astrometry.solve_field_bin == "solve-field"
     assert cfg.astrometry.search_radius_deg == 2.0
@@ -75,6 +85,8 @@ def test_env_data_dir_redirects_all_subdirectories(monkeypatch, tmp_path: Path) 
     assert cfg.paths.detections_dir == (server_data / "processed" / "detections").resolve()
     assert cfg.paths.previews_dir == (server_data / "processed" / "previews").resolve()
     assert cfg.paths.wcs_dir == (server_data / "processed" / "wcs").resolve()
+    assert cfg.paths.tracks_dir == (server_data / "processed" / "tracks").resolve()
+    assert cfg.paths.catalogs_dir == (server_data / "catalogs").resolve()
 
 
 def test_individual_subdir_and_astrometry_overrides(
@@ -83,10 +95,15 @@ def test_individual_subdir_and_astrometry_overrides(
     _clear_astro_env(monkeypatch)
     server_data = tmp_path / "server_storage"
     custom_raw = tmp_path / "fast_nvme_raw"
+    custom_cat_dir = tmp_path / "catalogs_mnt"
+    custom_cat_file = custom_cat_dir / "TKS_Conj.xlsx"
     astrometry_indexes = tmp_path / "astrometry_indexes"
 
     monkeypatch.setenv("ASTRO_DATA_DIR", str(server_data))
     monkeypatch.setenv("ASTRO_RAW_DIR", str(custom_raw))
+    monkeypatch.setenv("ASTRO_CATALOGS_DIR", str(custom_cat_dir))
+    monkeypatch.setenv("ASTRO_CATALOG_PATH", str(custom_cat_file))
+    monkeypatch.setenv("ASTRO_SITE_ELEVATION_M", "1125.5")
     monkeypatch.setenv("ASTROMETRY_INDEX_DIR", str(astrometry_indexes))
     monkeypatch.setenv("ASTROMETRY_SOLVE_FIELD_BIN", "/usr/bin/solve-field")
 
@@ -94,5 +111,8 @@ def test_individual_subdir_and_astrometry_overrides(
 
     assert cfg.paths.raw_dir == custom_raw.resolve()
     assert cfg.paths.processed_dir == (server_data / "processed").resolve()
+    assert cfg.paths.catalogs_dir == custom_cat_dir.resolve()
+    assert cfg.catalog_matching.catalog_path == custom_cat_file.resolve()
+    assert cfg.observer.default_elevation_m == 1125.5
     assert cfg.astrometry.index_dir == astrometry_indexes.resolve()
     assert cfg.astrometry.solve_field_bin == "/usr/bin/solve-field"

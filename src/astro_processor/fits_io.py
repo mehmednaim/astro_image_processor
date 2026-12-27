@@ -12,7 +12,7 @@ from typing import Any
 
 import astropy.units as u
 import numpy as np
-from astropy.coordinates import SkyCoord
+from astropy.coordinates import Angle, SkyCoord
 from astropy.io import fits
 from astropy.time import Time
 
@@ -118,6 +118,7 @@ class FitsMetadata:
     timesys: str = "UTC"
     jd_mid_source: str | None = None
     timing_warnings: tuple[str, ...] = ()
+    site_elevation_m: float | None = None
 
 
 @dataclass
@@ -309,6 +310,77 @@ def _parse_astropy_time(
         return t
     except Exception:
         return None
+
+
+def parse_site_angle_deg(
+    raw_val: str | float | None,
+    *,
+    is_lat: bool,
+) -> float | None:
+    """Parse FITS site latitude or longitude into decimal degrees.
+
+    Handles sexagesimal strings (``"39 38 11"``, ``"+39:38:11"``, ``"32 48 15 E"``),
+    signed floats, and numeric header values. Returns ``None`` on invalid input or
+    out-of-range coordinates.
+    """
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, (int, float)):
+        deg = float(raw_val)
+        if not np.isfinite(deg):
+            return None
+        limit = 90.0 if is_lat else 180.0
+        return deg if -limit <= deg <= limit else None
+
+    text = str(raw_val).strip()
+    if not text:
+        return None
+
+    # First check direct decimal float
+    try:
+        deg = float(text)
+        if np.isfinite(deg):
+            limit = 90.0 if is_lat else 180.0
+            return deg if -limit <= deg <= limit else None
+    except ValueError:
+        pass
+
+    sign = 1.0
+    upper = text.upper()
+    if upper[-1] in ("N", "S", "E", "W"):
+        hemisphere = upper[-1]
+        text = text[:-1].strip()
+        if is_lat and hemisphere == "S":
+            sign = -1.0
+        elif not is_lat and hemisphere == "W":
+            sign = -1.0
+
+    try:
+        angle = Angle(text, unit=u.deg)
+        deg = float(angle.deg)
+        if sign < 0.0 and deg > 0.0:
+            deg = -deg
+        if not np.isfinite(deg):
+            return None
+        limit = 90.0 if is_lat else 180.0
+        return deg if -limit <= deg <= limit else None
+    except Exception:
+        return None
+
+
+def jd_to_astropy_time(jd_value: float, timesys: str = "UTC") -> Time:
+    """Convert a Julian Date in the given ``TIMESYS`` label to an ``astropy.time.Time``.
+
+    Note: ``FitsMetadata`` stores ``GPS`` timestamps already shifted by ``+19 s`` into
+    the ``tai`` scale when derived from ``DATE-OBS`` / ``DATE-AVG``; if ``timesys`` is
+    explicitly ``"GPS"`` we map to ``"tai"`` (matching ``_TIMESYS_SCALE_MAP``).
+    """
+    key = (timesys or "UTC").strip().upper()
+    if key in _TIMESYS_SCALE_MAP:
+        _, scale, _ = _TIMESYS_SCALE_MAP[key]
+    else:
+        scale = "utc"
+    return Time(float(jd_value), format="jd", scale=scale)
 
 
 def _compute_jd_and_mid(
@@ -521,6 +593,9 @@ def _extract_metadata(
         airmass=_to_float(_first_present(header, ("AIRMASS",))),
         site_lat=_to_str(_first_present(header, ("SITELAT",))),
         site_lon=_to_str(_first_present(header, ("SITELONG",))),
+        site_elevation_m=_to_float(
+            _first_present(header, ("SITEELEV", "ALT-OBS", "OBSGEO-H", "ELEVATIO"))
+        ),
         has_wcs=_has_celestial_wcs(header),
         tracking_mode=tracking_mode,
         tracking_hint=tracking_hint,

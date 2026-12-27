@@ -24,6 +24,8 @@ class PathsConfig:
     detections_dir: Path
     previews_dir: Path
     wcs_dir: Path
+    tracks_dir: Path = Path("data/processed/tracks")
+    catalogs_dir: Path = Path("data/catalogs")
 
     def ensure_directories(self) -> None:
         """Create configured data directories if they do not exist."""
@@ -37,6 +39,8 @@ class PathsConfig:
             self.detections_dir,
             self.previews_dir,
             self.wcs_dir,
+            self.tracks_dir,
+            self.catalogs_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -111,6 +115,59 @@ class DetectionConfig:
 
 
 @dataclass(frozen=True)
+class ObserverConfig:
+    """Topocentric ICRS/J2000 observer defaults when FITS headers lack site fields."""
+
+    default_lat_deg: float = 39.636389
+    default_lon_deg: float = 32.804167
+    default_elevation_m: float = 1050.0
+
+
+@dataclass(frozen=True)
+class TrackingConfig:
+    """Parameters governing multi-layer star rejection, track linking, and kinematics."""
+
+    star_celestial_tol_arcsec: float = 4.0
+    star_wcs_rms_multiplier: float = 2.5
+    max_star_celestial_tol_arcsec: float = 15.0
+    corr_star_match_tol_arcsec: float = 4.5
+    min_stationary_frames_for_star: int = 2
+    nt_star_length_rel_tol: float = 0.35
+    nt_star_angle_tol_deg: float = 10.0
+    nt_rescue_min_frames: int = 3
+    nt_rescue_exposure_vel_rel_tol: float = 0.35
+    min_track_points: int = 2
+    max_missed_frames: int = 2
+    confirm_gate_arcsec: float = 25.0
+    birth_nt_point_gate_arcsec: float = 45.0
+    birth_nt_drift_tol_arcsec_s: float = 6.0
+    max_angular_rate_arcsec_s: float = 600.0
+    accel_allowance_arcsec_s2: float = 0.35
+    velocity_smoothing_alpha: float = 0.65
+    edge_or_saturated_gate_multiplier: float = 1.75
+    edge_or_saturated_vel_weight: float = 0.25
+    pixel_fallback_max_rate_px_s: float = 80.0
+    pixel_fallback_gate_px: float = 20.0
+    geo_stationary_max_drift_arcsec_s: float = 0.15
+    geo_drifting_max_drift_arcsec_s: float = 5.5
+    track_id_prefix: str = "TRK"
+
+
+@dataclass(frozen=True)
+class CatalogMatchingConfig:
+    """Parameters for dual-mode ephemeris and conjunction workbook matching."""
+
+    catalog_path: Path | None = None
+    ephemeris_match_gate_arcsec: float = 120.0
+    conjunction_match_gate_arcsec: float = 1500.0
+    conjunction_tca_window_s: float = 3600.0
+    max_extrapolation_s: float = 120.0
+    catalog_timesys: str = "UTC"
+    catalog_time_offset_s: float = 0.0
+    prefer_sp_over_tle: bool = True
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Top-level application configuration."""
 
@@ -122,6 +179,9 @@ class AppConfig:
     detection: DetectionConfig
     plotting_backend: str
     fits_extensions: tuple[str, ...]
+    observer: ObserverConfig = ObserverConfig()
+    tracking: TrackingConfig = TrackingConfig()
+    catalog_matching: CatalogMatchingConfig = CatalogMatchingConfig()
 
 
 def get_project_root() -> Path:
@@ -174,10 +234,13 @@ def load_config(
         raw_cfg: dict[str, Any] = yaml.safe_load(handle) or {}
 
     paths_cfg: dict[str, Any] = raw_cfg.get("paths", {})
+    observer_cfg: dict[str, Any] = raw_cfg.get("observer", {})
     astrometry_cfg: dict[str, Any] = raw_cfg.get("astrometry", {})
     telescope_cfg: dict[str, Any] = raw_cfg.get("telescope", {})
     calibration_cfg: dict[str, Any] = raw_cfg.get("calibration", {})
     detection_cfg: dict[str, Any] = raw_cfg.get("detection", {})
+    tracking_cfg: dict[str, Any] = raw_cfg.get("tracking", {})
+    catalog_cfg: dict[str, Any] = raw_cfg.get("catalog_matching", {})
     plotting_cfg: dict[str, Any] = raw_cfg.get("plotting", {})
     fits_cfg: dict[str, Any] = raw_cfg.get("fits", {})
 
@@ -214,6 +277,23 @@ def load_config(
         paths_cfg.get("previews_subdir", "previews"), processed_dir
     )
     wcs_dir = _resolve_path(paths_cfg.get("wcs_subdir", "wcs"), processed_dir)
+    tracks_dir = _resolve_path(paths_cfg.get("tracks_subdir", "tracks"), processed_dir)
+    catalogs_dir = (
+        _resolve_path(env_cat_dir, project_root)
+        if (env_cat_dir := _read_env("ASTRO_CATALOGS_DIR"))
+        else _resolve_path(paths_cfg.get("catalogs_subdir", "catalogs"), data_dir)
+    )
+
+    elev_env = _read_env("ASTRO_SITE_ELEVATION_M")
+    observer = ObserverConfig(
+        default_lat_deg=float(observer_cfg.get("default_lat_deg", 39.636389)),
+        default_lon_deg=float(observer_cfg.get("default_lon_deg", 32.804167)),
+        default_elevation_m=(
+            float(elev_env)
+            if elev_env is not None
+            else float(observer_cfg.get("default_elevation_m", 1050.0))
+        ),
+    )
 
     astrometry_index_value = _read_env("ASTROMETRY_INDEX_DIR") or astrometry_cfg.get(
         "index_dir", "data/astrometry_indexes"
@@ -319,6 +399,88 @@ def load_config(
         ),
     )
 
+    tracking = TrackingConfig(
+        star_celestial_tol_arcsec=float(
+            tracking_cfg.get("star_celestial_tol_arcsec", 4.0)
+        ),
+        star_wcs_rms_multiplier=float(
+            tracking_cfg.get("star_wcs_rms_multiplier", 2.5)
+        ),
+        max_star_celestial_tol_arcsec=float(
+            tracking_cfg.get("max_star_celestial_tol_arcsec", 15.0)
+        ),
+        corr_star_match_tol_arcsec=float(
+            tracking_cfg.get("corr_star_match_tol_arcsec", 4.5)
+        ),
+        min_stationary_frames_for_star=int(
+            tracking_cfg.get("min_stationary_frames_for_star", 2)
+        ),
+        nt_star_length_rel_tol=float(tracking_cfg.get("nt_star_length_rel_tol", 0.35)),
+        nt_star_angle_tol_deg=float(tracking_cfg.get("nt_star_angle_tol_deg", 10.0)),
+        nt_rescue_min_frames=int(tracking_cfg.get("nt_rescue_min_frames", 3)),
+        nt_rescue_exposure_vel_rel_tol=float(
+            tracking_cfg.get("nt_rescue_exposure_vel_rel_tol", 0.35)
+        ),
+        min_track_points=int(tracking_cfg.get("min_track_points", 2)),
+        max_missed_frames=int(tracking_cfg.get("max_missed_frames", 2)),
+        confirm_gate_arcsec=float(tracking_cfg.get("confirm_gate_arcsec", 25.0)),
+        birth_nt_point_gate_arcsec=float(
+            tracking_cfg.get("birth_nt_point_gate_arcsec", 45.0)
+        ),
+        birth_nt_drift_tol_arcsec_s=float(
+            tracking_cfg.get("birth_nt_drift_tol_arcsec_s", 6.0)
+        ),
+        max_angular_rate_arcsec_s=float(
+            tracking_cfg.get("max_angular_rate_arcsec_s", 600.0)
+        ),
+        accel_allowance_arcsec_s2=float(
+            tracking_cfg.get("accel_allowance_arcsec_s2", 0.35)
+        ),
+        velocity_smoothing_alpha=float(
+            tracking_cfg.get("velocity_smoothing_alpha", 0.65)
+        ),
+        edge_or_saturated_gate_multiplier=float(
+            tracking_cfg.get("edge_or_saturated_gate_multiplier", 1.75)
+        ),
+        edge_or_saturated_vel_weight=float(
+            tracking_cfg.get("edge_or_saturated_vel_weight", 0.25)
+        ),
+        pixel_fallback_max_rate_px_s=float(
+            tracking_cfg.get("pixel_fallback_max_rate_px_s", 80.0)
+        ),
+        pixel_fallback_gate_px=float(tracking_cfg.get("pixel_fallback_gate_px", 20.0)),
+        geo_stationary_max_drift_arcsec_s=float(
+            tracking_cfg.get("geo_stationary_max_drift_arcsec_s", 0.15)
+        ),
+        geo_drifting_max_drift_arcsec_s=float(
+            tracking_cfg.get("geo_drifting_max_drift_arcsec_s", 5.5)
+        ),
+        track_id_prefix=str(tracking_cfg.get("track_id_prefix", "TRK")),
+    )
+
+    catalog_path_raw = _read_env("ASTRO_CATALOG_PATH") or catalog_cfg.get("catalog_path")
+    catalog_path = (
+        _resolve_path(catalog_path_raw, project_root)
+        if catalog_path_raw is not None and str(catalog_path_raw).strip()
+        else None
+    )
+    catalog_matching = CatalogMatchingConfig(
+        catalog_path=catalog_path,
+        ephemeris_match_gate_arcsec=float(
+            catalog_cfg.get("ephemeris_match_gate_arcsec", 120.0)
+        ),
+        conjunction_match_gate_arcsec=float(
+            catalog_cfg.get("conjunction_match_gate_arcsec", 1500.0)
+        ),
+        conjunction_tca_window_s=float(
+            catalog_cfg.get("conjunction_tca_window_s", 3600.0)
+        ),
+        max_extrapolation_s=float(catalog_cfg.get("max_extrapolation_s", 120.0)),
+        catalog_timesys=str(catalog_cfg.get("catalog_timesys", "UTC")),
+        catalog_time_offset_s=float(catalog_cfg.get("catalog_time_offset_s", 0.0)),
+        prefer_sp_over_tle=bool(catalog_cfg.get("prefer_sp_over_tle", True)),
+    )
+
     plotting_backend = _read_env("MPLBACKEND") or plotting_cfg.get("backend", "Agg")
 
     extensions = tuple(
@@ -337,6 +499,8 @@ def load_config(
             detections_dir=detections_dir,
             previews_dir=previews_dir,
             wcs_dir=wcs_dir,
+            tracks_dir=tracks_dir,
+            catalogs_dir=catalogs_dir,
         ),
         astrometry=astrometry,
         telescope=TelescopeConfig(
@@ -347,4 +511,7 @@ def load_config(
         detection=detection,
         plotting_backend=plotting_backend,
         fits_extensions=extensions,
+        observer=observer,
+        tracking=tracking,
+        catalog_matching=catalog_matching,
     )

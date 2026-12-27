@@ -32,6 +32,8 @@ data/calibrated/*
 !data/calibrated/.gitkeep
 data/processed/*
 !data/processed/.gitkeep
+data/catalogs/*
+!data/catalogs/.gitkeep
 data/astrometry_indexes/
 
 # Python bytecode and caches

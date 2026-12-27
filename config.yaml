@@ -13,6 +13,14 @@ paths:
   detections_subdir: "detections"
   previews_subdir: "previews"
   wcs_subdir: "wcs"
+  tracks_subdir: "tracks"
+  catalogs_subdir: "catalogs"
+
+observer:
+  # Topocentric ICRS/J2000 observer defaults (Ankara/Gölbaşı) used when FITS header values are absent
+  default_lat_deg: 39.636389
+  default_lon_deg: 32.804167
+  default_elevation_m: 1050.0
 
 astrometry:
   # Local astrometry.net index directory (override with ASTROMETRY_INDEX_DIR in .env)
@@ -94,6 +102,47 @@ detection:
   # Optional explicit saturation ceiling (ADU); null infers from header SATURATE or default_saturation_adu
   saturation_adu: null
   default_saturation_adu: 62000.0
+
+tracking:
+  # Multi-layer star rejection tolerances (NT-first)
+  star_celestial_tol_arcsec: 4.0
+  star_wcs_rms_multiplier: 2.5
+  max_star_celestial_tol_arcsec: 15.0
+  corr_star_match_tol_arcsec: 4.5
+  min_stationary_frames_for_star: 2
+  nt_star_length_rel_tol: 0.35
+  nt_star_angle_tol_deg: 10.0
+  nt_rescue_min_frames: 3
+  nt_rescue_exposure_vel_rel_tol: 0.35
+  # Kinematic track linking (linear_sum_assignment + S^2 propagation)
+  min_track_points: 2
+  max_missed_frames: 2
+  confirm_gate_arcsec: 25.0
+  birth_nt_point_gate_arcsec: 45.0
+  birth_nt_drift_tol_arcsec_s: 6.0
+  max_angular_rate_arcsec_s: 600.0
+  accel_allowance_arcsec_s2: 0.35
+  velocity_smoothing_alpha: 0.65
+  edge_or_saturated_gate_multiplier: 1.75
+  edge_or_saturated_vel_weight: 0.25
+  # Fallback linking when WCS is unavailable
+  pixel_fallback_max_rate_px_s: 80.0
+  pixel_fallback_gate_px: 20.0
+  # Earth-fixed drift thresholds (arcsec/s) for track kinematic class labels
+  geo_stationary_max_drift_arcsec_s: 0.15
+  geo_drifting_max_drift_arcsec_s: 5.5
+  track_id_prefix: "TRK"
+
+catalog_matching:
+  # Optional default catalog/ephemeris/conjunction file path (override with ASTRO_CATALOG_PATH)
+  catalog_path: null
+  ephemeris_match_gate_arcsec: 120.0
+  conjunction_match_gate_arcsec: 1500.0
+  conjunction_tca_window_s: 3600.0
+  max_extrapolation_s: 120.0
+  catalog_timesys: "UTC"
+  catalog_time_offset_s: 0.0
+  prefer_sp_over_tle: true
 
 fits:
   extensions:

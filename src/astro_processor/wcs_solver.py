@@ -70,6 +70,7 @@ class WcsSolveResult:
     residual_rms_arcsec: float | None = None
     residual_rms_px: float | None = None
     tweak_order_used: int | None = None
+    corr_stars_radec_deg: tuple[tuple[float, float], ...] = ()
 
 
 def _resolve_solve_field_binary(binary: str) -> str | None:
@@ -171,6 +172,43 @@ def evaluate_corr_quality(
             rms_arcsec = float(rms_px * pixel_scale_arcsec)
 
     return n_matched, rms_arcsec, rms_px
+
+
+def extract_corr_star_coords(
+    corr_path: str | Path,
+) -> tuple[tuple[float, float], ...]:
+    """Read catalog star coordinates ``(ra_deg, dec_deg)`` from an astrometry.net ``.corr`` table.
+
+    Prefers ``INDEX_RA`` / ``INDEX_DEC`` (catalog coordinates), falling back to
+    ``FIELD_RA`` / ``FIELD_DEC`` when index columns are absent. Normalizes RA to ``[0, 360)``.
+    """
+    cpath = Path(corr_path)
+    if not cpath.is_file():
+        return ()
+
+    with fits.open(cpath) as hdul:
+        if len(hdul) < 2 or hdul[1].data is None:
+            return ()
+        tbl = hdul[1].data
+        if len(tbl) == 0:
+            return ()
+        col_map = {name.upper(): name for name in (tbl.columns.names or ())}
+        if {"INDEX_RA", "INDEX_DEC"}.issubset(col_map):
+            ra_col = col_map["INDEX_RA"]
+            dec_col = col_map["INDEX_DEC"]
+        elif {"FIELD_RA", "FIELD_DEC"}.issubset(col_map):
+            ra_col = col_map["FIELD_RA"]
+            dec_col = col_map["FIELD_DEC"]
+        else:
+            return ()
+
+        ras = np.asarray(tbl[ra_col], dtype=np.float64)
+        decs = np.asarray(tbl[dec_col], dtype=np.float64)
+        finite = np.isfinite(ras) & np.isfinite(decs)
+        return tuple(
+            (float(ra) % 360.0, float(dec))
+            for ra, dec in zip(ras[finite], decs[finite], strict=True)
+        )
 
 
 def write_xy_flux_xyls(
@@ -895,11 +933,13 @@ def solve_wcs(
                 matched_stars: int | None = None
                 rms_arcsec: float | None = None
                 rms_px: float | None = None
+                corr_stars: tuple[tuple[float, float], ...] = ()
                 if corr_path.is_file():
                     try:
                         matched_stars, rms_arcsec, rms_px = evaluate_corr_quality(
                             corr_path, pixel_scale_arcsec=pscale
                         )
+                        corr_stars = extract_corr_star_coords(corr_path)
                     except Exception as exc:
                         warnings_list.append(
                             f"Could not parse .corr table for ({method_label}): {exc}"
@@ -954,6 +994,7 @@ def solve_wcs(
                         round(rms_px, 4) if rms_px is not None else None
                     ),
                     tweak_order_used=tweak_used,
+                    corr_stars_radec_deg=corr_stars,
                 )
 
             if diag:
