@@ -142,6 +142,9 @@ catalog_matching:
   max_extrapolation_s: 120.0
   catalog_timesys: "UTC"
   catalog_time_offset_s: 0.0
+  # Mode 1 ephemeris coordinate frame and aberration state (astrometric | apparent | geometric)
+  catalog_frame: "topocentric_icrs"
+  catalog_aberration_mode: "astrometric"
   prefer_sp_over_tle: true
 
 fits:

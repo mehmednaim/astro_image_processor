@@ -40,13 +40,19 @@ from astropy.coordinates import (
     GCRS,
     ITRS,
     SkyCoord,
+    get_body_barycentric_posvel,
 )
 from astropy.time import Time
 from scipy.interpolate import CubicSpline
 from scipy.optimize import linear_sum_assignment
 
 from astro_processor.config import CatalogMatchingConfig, ObserverConfig
-from astro_processor.fits_io import FitsMetadata, jd_to_astropy_time, parse_site_angle_deg
+from astro_processor.fits_io import (
+    FitsMetadata,
+    jd_to_astropy_time,
+    parse_site_angle_deg,
+    timesys_to_astropy_time,
+)
 from astro_processor.tracker import (
     MultiFrameTrackingResult,
     Track,
@@ -60,7 +66,27 @@ from astro_processor.tracker import (
 )
 
 GEO_RADIUS_KM: float = 42164.1696
+_C_KM_PER_S: float = 299792.458
 _LARGE_COST: float = 1e12
+
+_SUPPORTED_EPHEMERIS_FRAMES: frozenset[str] = frozenset(
+    {
+        "topocentric_icrs",
+        "topocentric_gcrs",
+        "topocentric_j2000",
+        "icrs",
+        "j2000",
+        "altaz",
+        "azel",
+        "topocentric_altaz",
+    }
+)
+_SUPPORTED_ABERRATION_MODES: frozenset[str] = frozenset(
+    {"astrometric", "apparent", "geometric"}
+)
+_BUILTIN_EXCEL_DATE_NUMFMTS: frozenset[int] = frozenset(
+    {14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 30, 36, 45, 46, 47, 50, 57}
+)
 
 _PRIMARY_SLOT_RE = re.compile(
     r"(?P<name>T[ÜU]RKSAT-[^\s\(]+)\s*\((?P<norad>\d+)\s*/\s*(?P<cospar>[^\)]+)\)",
@@ -140,6 +166,7 @@ class ConjunctionEvent:
     radial_km: float
     in_track_km: float
     cross_track_km: float
+    ric_distance_mismatch: bool = False
 
 
 @dataclass(frozen=True)
@@ -167,6 +194,8 @@ class TrackPrediction:
     o_c_dec_arcsec: tuple[float | None, ...]
     o_c_sep_arcsec: tuple[float | None, ...]
     o_c_rms_arcsec: float | None
+    match_quality: str | None = None
+    quality_flags: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -225,8 +254,15 @@ def _col_letters_to_index(letters: str) -> int:
     return idx - 1
 
 
+def _is_excel_date_format_code(fmt_code: str) -> bool:
+    cleaned = re.sub(r'"[^"]*"', "", fmt_code)
+    cleaned = re.sub(r"\[[^\]]*\]", "", cleaned)
+    cleaned = re.sub(r"\\.", "", cleaned).lower()
+    return any(tok in cleaned for tok in ("y", "d", "h", "s"))
+
+
 def _read_xlsx_sheets_stdlib(path: Path) -> dict[str, list[list[Any]]]:
-    """Read ``.xlsx`` sheets via zipfile + ElementTree (handles sparse cells & inlineStr)."""
+    """Read ``.xlsx`` sheets via zipfile + ElementTree (handles sparse cells, inlineStr & date styles)."""
     ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     m_tag = lambda name: f"{{{ns_main}}}{name}"
@@ -241,6 +277,27 @@ def _read_xlsx_sheets_stdlib(path: Path) -> dict[str, list[list[Any]]]:
                 shared_strings.append(
                     "".join(t.text or "" for t in si.findall(f".//{m_tag('t')}"))
                 )
+
+        date_xf_indices: set[int] = set()
+        if "xl/styles.xml" in names:
+            st_root = ET.fromstring(zf.read("xl/styles.xml"))
+            custom_fmts: dict[int, str] = {}
+            for nf in st_root.findall(f".//{m_tag('numFmts')}/{m_tag('numFmt')}"):
+                try:
+                    custom_fmts[int(nf.attrib["numFmtId"])] = nf.attrib.get("formatCode", "")
+                except (KeyError, ValueError):
+                    continue
+            for xf_idx, xf in enumerate(
+                st_root.findall(f".//{m_tag('cellXfs')}/{m_tag('xf')}")
+            ):
+                try:
+                    nf_id = int(xf.attrib.get("numFmtId", "0"))
+                except ValueError:
+                    continue
+                if nf_id in _BUILTIN_EXCEL_DATE_NUMFMTS or (
+                    nf_id in custom_fmts and _is_excel_date_format_code(custom_fmts[nf_id])
+                ):
+                    date_xf_indices.add(xf_idx)
 
         wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
         rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
@@ -269,6 +326,8 @@ def _read_xlsx_sheets_stdlib(path: Path) -> dict[str, list[list[Any]]]:
                     m_ref = _CELL_REF_RE.match(ref)
                     col_idx = _col_letters_to_index(m_ref.group(1)) if m_ref else (max_col + 1)
                     c_type = c_el.attrib.get("t", "")
+                    style_attr = c_el.attrib.get("s")
+                    style_idx = int(style_attr) if (style_attr and style_attr.isdigit()) else -1
                     v_el = c_el.find(m_tag("v"))
                     is_el = c_el.find(m_tag("is"))
                     val: Any = None
@@ -283,7 +342,11 @@ def _read_xlsx_sheets_stdlib(path: Path) -> dict[str, list[list[Any]]]:
                     elif v_el is not None and v_el.text is not None:
                         raw_txt = v_el.text.strip()
                         try:
-                            val = float(raw_txt)
+                            f_num = float(raw_txt)
+                            if style_idx in date_xf_indices and math.isfinite(f_num) and f_num > 0.0:
+                                val = datetime(1899, 12, 30) + timedelta(days=f_num)
+                            else:
+                                val = f_num
                         except ValueError:
                             val = raw_txt
                     if val is not None:
@@ -355,34 +418,38 @@ def _parse_float(value: Any) -> float | None:
         return None
 
 
-def _excel_serial_to_jd_utc(serial: float) -> float:
-    dt = datetime(1899, 12, 30, tzinfo=timezone.utc) + timedelta(days=float(serial))
-    return float(Time(dt, scale="utc").jd)
-
-
 def _parse_timestamp_to_jd_utc(
     value: Any,
     *,
     is_mjd: bool = False,
     timesys: str = "UTC",
     time_offset_s: float = 0.0,
+    warnings_out: list[str] | None = None,
 ) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, datetime):
-        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-        t = Time(dt.astimezone(timezone.utc), scale="utc")
-        return float((t + time_offset_s * u.s).utc.jd)
+        try:
+            t = timesys_to_astropy_time(value, timesys)
+            return float((t + time_offset_s * u.s).utc.jd)
+        except Exception:
+            return None
 
     num = _parse_float(value)
     if num is not None:
         if is_mjd:
+            if not (0.0 < num < 200000.0):
+                return None
             jd_val = num + 2400000.5
         elif 2000000.0 <= num <= 3000000.0:
             jd_val = num
         elif 40000.0 <= num <= 90000.0:
-            # Distinguishes MJD vs Excel serial cleanly (Excel 2026 ≈ 46380; MJD 2026 ≈ 61398)
-            jd_val = num + 2400000.5 if is_mjd else _excel_serial_to_jd_utc(num)
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"Ambiguous numeric timestamp {num!r} in [40000, 90000] without an MJD "
+                    "column header; skipping row instead of assuming Excel serial date."
+                )
+            return None
         else:
             return None
         t = jd_to_astropy_time(jd_val, timesys)
@@ -403,19 +470,13 @@ def _parse_timestamp_to_jd_utc(
     ):
         try:
             dt = datetime.strptime(text, fmt)
-            t = Time(dt.isoformat(), scale=(timesys or "utc").lower() if (timesys or "").upper() in {"UTC", "TAI", "TT", "UT1", "TDB", "TCG", "TCB"} else "utc")
+            t = timesys_to_astropy_time(dt.isoformat(), timesys)
             return float((t + time_offset_s * u.s).utc.jd)
         except ValueError:
             continue
 
     try:
-        scale_key = (timesys or "UTC").strip().upper()
-        astropy_scale = (
-            scale_key.lower()
-            if scale_key in {"UTC", "TAI", "TT", "UT1", "TDB", "TCG", "TCB"}
-            else "utc"
-        )
-        t = Time(text, scale=astropy_scale)
+        t = timesys_to_astropy_time(text, timesys)
         return float((t + time_offset_s * u.s).utc.jd)
     except Exception:
         return None
@@ -432,17 +493,32 @@ def _normalize_col_name(raw: Any) -> str:
     return text
 
 
-def _find_header_column(headers: Sequence[str], candidates: Sequence[str]) -> int | None:
+def _find_header_column(
+    headers: Sequence[str],
+    candidates: Sequence[str],
+    *,
+    exclude_indices: set[int] | None = None,
+    word_boundary: bool = False,
+) -> int | None:
+    excluded = exclude_indices or set()
     norm_headers = [_normalize_col_name(h) for h in headers]
     for cand in candidates:
         nc = _normalize_col_name(cand)
         for idx, nh in enumerate(norm_headers):
-            if nh == nc:
+            if idx not in excluded and nh == nc:
                 return idx
     for cand in candidates:
         nc = _normalize_col_name(cand)
+        if not nc:
+            continue
+        pat = re.compile(rf"(?<![a-z0-9]){re.escape(nc)}(?![a-z0-9])") if word_boundary else None
         for idx, nh in enumerate(norm_headers):
-            if nc and nc in nh:
+            if idx in excluded:
+                continue
+            if pat is not None:
+                if pat.search(nh):
+                    return idx
+            elif nc in nh:
                 return idx
     return None
 
@@ -566,6 +642,18 @@ def _parse_conjunction_sheets(
                 if (c_min_d is not None and c_min_d < len(row))
                 else None
             )
+            ric_norm = math.sqrt(rad_km * rad_km + in_km * in_km + cross_km * cross_km)
+            ric_mismatch = False
+            if min_d is not None:
+                abs_diff = abs(ric_norm - min_d)
+                rel_diff = abs_diff / max(abs(min_d), 1e-6)
+                if min_d < 0.0 or (abs_diff > 0.05 and rel_diff > 0.02):
+                    ric_mismatch = True
+                    warnings_list.append(
+                        f"RIC norm ({ric_norm:.4f} km) differs from Min Distance "
+                        f"({min_d:.4f} km) for {sec_name} vs {tks_name} ({source_label}); "
+                        "verify RIC frame/units."
+                    )
             events.append(
                 ConjunctionEvent(
                     source_sheet=source_label,
@@ -579,6 +667,7 @@ def _parse_conjunction_sheets(
                     radial_km=rad_km,
                     in_track_km=in_km,
                     cross_track_km=cross_km,
+                    ric_distance_mismatch=ric_mismatch,
                 )
             )
 
@@ -590,7 +679,7 @@ def _parse_conjunction_sheets(
         mode="conjunction_workbook",
         primary_slots=tuple(primary_slots),
         conjunction_events=tuple(events),
-        warnings=tuple(warnings_list),
+        warnings=tuple(dict.fromkeys(warnings_list)),
     )
 
 
@@ -599,14 +688,76 @@ def _parse_conjunction_sheets(
 # ---------------------------------------------------------------------------
 
 
+def _validate_ephemeris_frame_and_aberration(
+    catalog_frame: str,
+    catalog_aberration_mode: str = "astrometric",
+) -> tuple[str, str]:
+    frame_norm = re.sub(r"[\s\-]+", "_", (catalog_frame or "").strip().lower())
+    if frame_norm not in _SUPPORTED_EPHEMERIS_FRAMES:
+        raise ValueError(
+            f"Unsupported catalog_frame={catalog_frame!r}: Mode 1 ephemeris matching "
+            "requires topocentric ICRS/J2000 (or topocentric AltAz) coordinates; "
+            "geocentric, TEME, or Earth-fixed frames introduce large parallax/precession errors."
+        )
+    aberr_norm = (catalog_aberration_mode or "").strip().lower()
+    if aberr_norm not in _SUPPORTED_ABERRATION_MODES:
+        raise ValueError(
+            f"Unsupported catalog_aberration_mode={catalog_aberration_mode!r}: "
+            "expected 'astrometric', 'apparent', or 'geometric'."
+        )
+    return frame_norm, aberr_norm
+
+
+def _apply_relativistic_aberration(u_vec: np.ndarray, beta_vec: np.ndarray) -> np.ndarray:
+    """Apply exact special-relativistic aberration shift ``beta_vec = v / c`` to unit vector ``u_vec``."""
+    u_norm = u_vec / max(float(np.linalg.norm(u_vec)), 1e-15)
+    b2 = float(np.dot(beta_vec, beta_vec))
+    if b2 <= 1e-30:
+        return u_norm
+    gamma_inv = math.sqrt(max(0.0, 1.0 - b2))
+    bu = float(np.dot(beta_vec, u_norm))
+    u_shifted = (
+        gamma_inv * u_norm
+        + beta_vec
+        + ((1.0 - gamma_inv) * bu / b2) * beta_vec
+    ) / (1.0 + bu)
+    return u_shifted / max(float(np.linalg.norm(u_shifted)), 1e-15)
+
+
+def _ephemeris_unit_vec_to_astrometric_icrs(
+    u_in: np.ndarray,
+    jd_utc: float,
+    aberration_mode: str,
+    observer_location: ObserverLocation | None,
+) -> np.ndarray:
+    """Convert an ephemeris topocentric direction into WCS star-catalog astrometric ICRS."""
+    if aberration_mode == "astrometric":
+        return u_in
+    obstime = Time(jd_utc, format="jd", scale="utc")
+    _, earth_vel = get_body_barycentric_posvel("earth", obstime)
+    v_earth_kms = earth_vel.xyz.to_value(u.km / u.s)
+    if aberration_mode == "geometric":
+        return _apply_relativistic_aberration(u_in, -v_earth_kms / _C_KM_PER_S)
+    # "apparent": remove both annual and diurnal stellar aberration
+    obs_loc = observer_location or resolve_observer_location()
+    _, obs_vel = obs_loc.to_earth_location().get_gcrs_posvel(obstime)
+    v_tot_kms = v_earth_kms + obs_vel.xyz.to_value(u.km / u.s)
+    return _apply_relativistic_aberration(u_in, -v_tot_kms / _C_KM_PER_S)
+
+
 def _parse_ephemeris_rows(
     path: Path,
     rows: list[list[Any]],
     *,
     catalog_timesys: str = "UTC",
     catalog_time_offset_s: float = 0.0,
+    catalog_frame: str = "topocentric_icrs",
+    catalog_aberration_mode: str = "astrometric",
     observer_location: ObserverLocation | None = None,
 ) -> LoadedCatalog:
+    frame_norm, aberr_norm = _validate_ephemeris_frame_and_aberration(
+        catalog_frame, catalog_aberration_mode
+    )
     warnings_list: list[str] = []
     if not rows:
         return LoadedCatalog(
@@ -642,21 +793,51 @@ def _parse_ephemeris_rows(
     )
     c_norad = _find_header_column(headers, ("norad id", "norad_id", "norad"))
     c_timesys = _find_header_column(headers, ("timesys", "time_scale", "scale"))
-    c_jd_mid = _find_header_column(headers, ("jd_mid", "jd-mid"))
-    c_jd = _find_header_column(headers, ("jd",))
-    c_mjd = _find_header_column(headers, ("mjd", "mjd_obs", "mjd-obs"))
-    c_time = _find_header_column(headers, ("utc", "date_obs", "date-obs", "epoch", "time"))
+    c_frame = _find_header_column(
+        headers,
+        ("coord_frame", "ref_frame", "reference_frame", "frame"),
+        word_boundary=True,
+    )
+    # Resolve MJD and JD_MID before JD with token boundaries so "jd" never steals "mjd"
+    c_mjd = _find_header_column(
+        headers,
+        ("mjd_mid", "mjd-mid", "mjd_avg", "mjd-avg", "mjd_obs", "mjd-obs", "mjd"),
+        word_boundary=True,
+    )
+    used_time_cols: set[int] = {c for c in (c_mjd,) if c is not None}
+    c_jd_mid = _find_header_column(
+        headers,
+        ("jd_mid", "jd-mid", "jd_avg", "jd-avg"),
+        exclude_indices=used_time_cols,
+        word_boundary=True,
+    )
+    if c_jd_mid is not None:
+        used_time_cols.add(c_jd_mid)
+    c_jd = _find_header_column(
+        headers,
+        ("jd", "jd_obs", "jd-obs"),
+        exclude_indices=used_time_cols,
+        word_boundary=True,
+    )
+    if c_jd is not None:
+        used_time_cols.add(c_jd)
+    c_time = _find_header_column(
+        headers,
+        ("utc", "date_obs", "date-obs", "epoch", "time"),
+        exclude_indices=used_time_cols,
+    )
     c_ra = _find_header_column(headers, ("ra_deg", "ra(derece)", "ra (deg)", "ra"))
     c_dec = _find_header_column(headers, ("dec_deg", "dec(derece)", "dec (deg)", "dec"))
     c_az = _find_header_column(headers, ("az_deg", "az(derece)", "azimuth", "az"))
     c_el = _find_header_column(headers, ("el_deg", "el(derece)", "alt_deg", "elevation", "alt", "el"))
 
     use_azel = (c_ra is None or c_dec is None) and (c_az is not None and c_el is not None)
-    if use_azel and observer_location is None:
+    if (use_azel or aberr_norm == "apparent") and observer_location is None:
         observer_location = resolve_observer_location()
-        warnings_list.append(
-            "Az/El catalog detected without explicit observer_location; using default Ankara/Gölbaşı site."
-        )
+        if use_azel:
+            warnings_list.append(
+                "Az/El catalog detected without explicit observer_location; using default Ankara/Gölbaşı site."
+            )
 
     earth_loc = observer_location.to_earth_location() if (use_azel and observer_location) else None
 
@@ -664,6 +845,11 @@ def _parse_ephemeris_rows(
     for row in rows[header_idx + 1 :]:
         if not row:
             continue
+        if c_frame is not None and c_frame < len(row) and row[c_frame] is not None:
+            row_frame_txt = str(row[c_frame]).strip()
+            if row_frame_txt:
+                _validate_ephemeris_frame_and_aberration(row_frame_txt, aberr_norm)
+
         row_ts = (
             str(row[c_timesys]).strip()
             if (c_timesys is not None and c_timesys < len(row) and row[c_timesys])
@@ -672,30 +858,47 @@ def _parse_ephemeris_rows(
         jd_utc: float | None = None
         if c_jd_mid is not None and c_jd_mid < len(row):
             jd_utc = _parse_timestamp_to_jd_utc(
-                row[c_jd_mid], timesys=row_ts, time_offset_s=catalog_time_offset_s
-            )
-        if jd_utc is None and c_jd is not None and c_jd < len(row):
-            jd_utc = _parse_timestamp_to_jd_utc(
-                row[c_jd], timesys=row_ts, time_offset_s=catalog_time_offset_s
+                row[c_jd_mid],
+                timesys=row_ts,
+                time_offset_s=catalog_time_offset_s,
+                warnings_out=warnings_list,
             )
         if jd_utc is None and c_mjd is not None and c_mjd < len(row):
             jd_utc = _parse_timestamp_to_jd_utc(
-                row[c_mjd], is_mjd=True, timesys=row_ts, time_offset_s=catalog_time_offset_s
+                row[c_mjd],
+                is_mjd=True,
+                timesys=row_ts,
+                time_offset_s=catalog_time_offset_s,
+                warnings_out=warnings_list,
+            )
+        if jd_utc is None and c_jd is not None and c_jd < len(row):
+            jd_utc = _parse_timestamp_to_jd_utc(
+                row[c_jd],
+                timesys=row_ts,
+                time_offset_s=catalog_time_offset_s,
+                warnings_out=warnings_list,
             )
         if jd_utc is None and c_time is not None and c_time < len(row):
             jd_utc = _parse_timestamp_to_jd_utc(
-                row[c_time], timesys=row_ts, time_offset_s=catalog_time_offset_s
+                row[c_time],
+                timesys=row_ts,
+                time_offset_s=catalog_time_offset_s,
+                warnings_out=warnings_list,
             )
         if jd_utc is None:
             continue
 
-        ra_deg: float | None = None
-        dec_deg: float | None = None
+        u_sky: np.ndarray | None = None
         if not use_azel:
             if c_ra is None or c_dec is None or max(c_ra, c_dec) >= len(row):
                 continue
             ra_deg = _parse_float(row[c_ra])
             dec_deg = _parse_float(row[c_dec])
+            if ra_deg is not None and dec_deg is not None:
+                u_raw = radec_to_unit_vec(ra_deg, dec_deg)
+                u_sky = _ephemeris_unit_vec_to_astrometric_icrs(
+                    u_raw, jd_utc, aberr_norm, observer_location
+                )
         else:
             if max(c_az, c_el) >= len(row) or earth_loc is None:  # type: ignore[arg-type]
                 continue
@@ -708,10 +911,9 @@ def _parse_ephemeris_rows(
                     alt=el_v * u.deg,
                     frame=AltAz(obstime=obstime, location=earth_loc),
                 ).icrs
-                ra_deg = float(aa.ra.deg) % 360.0
-                dec_deg = float(aa.dec.deg)
+                u_sky = radec_to_unit_vec(float(aa.ra.deg) % 360.0, float(aa.dec.deg))
 
-        if ra_deg is None or dec_deg is None:
+        if u_sky is None:
             continue
         obj_name = (
             str(row[c_obj]).strip()
@@ -723,7 +925,7 @@ def _parse_ephemeris_rows(
             if (c_norad is not None and c_norad < len(row) and row[c_norad] is not None and str(row[c_norad]).strip())
             else None
         )
-        grouped[obj_name].append((jd_utc, radec_to_unit_vec(ra_deg, dec_deg), norad_val))
+        grouped[obj_name].append((jd_utc, u_sky, norad_val))
 
     ephemerides: list[EphemerisSeries] = []
     for obj_name in sorted(grouped.keys()):
@@ -748,7 +950,7 @@ def _parse_ephemeris_rows(
                 jd_utc=np.array(dedup_t, dtype=np.float64),
                 unit_vecs=np.vstack(dedup_u),
                 norad_id=norad_id,
-                coord_frame="icrs",
+                coord_frame=frame_norm,
             )
         )
 
@@ -756,7 +958,7 @@ def _parse_ephemeris_rows(
         path=path,
         mode="ephemeris",
         ephemerides=tuple(ephemerides),
-        warnings=tuple(warnings_list),
+        warnings=tuple(dict.fromkeys(warnings_list)),
     )
 
 
@@ -783,6 +985,8 @@ def load_catalog(
     *,
     catalog_timesys: str = "UTC",
     catalog_time_offset_s: float = 0.0,
+    catalog_frame: str = "topocentric_icrs",
+    catalog_aberration_mode: str = "astrometric",
     observer_location: ObserverLocation | None = None,
     force_stdlib_xlsx: bool = False,
 ) -> LoadedCatalog:
@@ -796,21 +1000,33 @@ def load_catalog(
         sheets = read_xlsx_sheets(fpath, force_stdlib=force_stdlib_xlsx)
         if _detect_conjunction_workbook(sheets):
             return _parse_conjunction_sheets(fpath, sheets)
+        _validate_ephemeris_frame_and_aberration(catalog_frame, catalog_aberration_mode)
         # Try first sheet containing time + coordinate headers
+        collected_warnings: list[str] = []
         for rows in sheets.values():
             parsed = _parse_ephemeris_rows(
                 fpath,
                 rows,
                 catalog_timesys=catalog_timesys,
                 catalog_time_offset_s=catalog_time_offset_s,
+                catalog_frame=catalog_frame,
+                catalog_aberration_mode=catalog_aberration_mode,
                 observer_location=observer_location,
             )
             if parsed.ephemerides:
                 return parsed
+            collected_warnings.extend(parsed.warnings)
         return LoadedCatalog(
             path=fpath,
             mode="ephemeris",
-            warnings=(f"No recognizable ephemeris or conjunction sheets found in {fpath.name}.",),
+            warnings=tuple(
+                dict.fromkeys(
+                    [
+                        *collected_warnings,
+                        f"No recognizable ephemeris or conjunction sheets found in {fpath.name}.",
+                    ]
+                )
+            ),
         )
 
     rows = _read_delimited_rows(fpath)
@@ -819,6 +1035,8 @@ def load_catalog(
         rows,
         catalog_timesys=catalog_timesys,
         catalog_time_offset_s=catalog_time_offset_s,
+        catalog_frame=catalog_frame,
+        catalog_aberration_mode=catalog_aberration_mode,
         observer_location=observer_location,
     )
 
@@ -903,22 +1121,64 @@ def geo_itrs_to_topocentric_icrs(
     itrs_pos_km: np.ndarray,
     jd_obs_utc: float,
     observer_location: ObserverLocation,
+    *,
+    include_light_time: bool = True,
+    aberration_mode: str = "astrometric",
 ) -> tuple[float, float]:
-    """Transform an Earth-fixed ``ITRS`` satellite position (km) to topocentric ICRS/GCRS ``(ra, dec)``."""
+    """Transform an Earth-fixed ``ITRS`` satellite position (km) to topocentric ICRS ``(ra, dec)``.
+
+    By default computes the light-time retarded (``t_emit = t_obs - rho / c``) **astrometric**
+    ICRS direction (annual stellar aberration removed with ``-v_earth_bary / c`` so predicted
+    coordinates match star-catalog WCS plate solutions directly without invoking finite-distance
+    ``GCRS -> ICRS`` barycentric origin shifts).
+    """
+    aberr_norm = (aberration_mode or "").strip().lower()
+    if aberr_norm not in _SUPPORTED_ABERRATION_MODES:
+        raise ValueError(
+            f"Unsupported aberration_mode={aberration_mode!r}: "
+            "expected 'astrometric', 'apparent', or 'geometric'."
+        )
+
     obstime = Time(jd_obs_utc, format="jd", scale="utc")
-    sat_itrs = ITRS(
-        CartesianRepresentation(
-            x=float(itrs_pos_km[0]) * u.km,
-            y=float(itrs_pos_km[1]) * u.km,
-            z=float(itrs_pos_km[2]) * u.km,
-        ),
-        obstime=obstime,
+    cart_itrs = CartesianRepresentation(
+        x=float(itrs_pos_km[0]) * u.km,
+        y=float(itrs_pos_km[1]) * u.km,
+        z=float(itrs_pos_km[2]) * u.km,
     )
-    sat_gcrs = sat_itrs.transform_to(GCRS(obstime=obstime)).cartesian.xyz.to_value(u.km)
-    obs_gcrs, _ = observer_location.to_earth_location().get_gcrs_posvel(obstime)
+    obs_gcrs, obs_vel = observer_location.to_earth_location().get_gcrs_posvel(obstime)
     obs_xyz = obs_gcrs.xyz.to_value(u.km)
+
+    sat_gcrs = (
+        ITRS(cart_itrs, obstime=obstime)
+        .transform_to(GCRS(obstime=obstime))
+        .cartesian.xyz.to_value(u.km)
+    )
+    if include_light_time:
+        tau_s = float(np.linalg.norm(sat_gcrs - obs_xyz)) / _C_KM_PER_S
+        for _ in range(2):
+            t_emit = obstime - tau_s * u.s
+            sat_gcrs = (
+                ITRS(cart_itrs, obstime=t_emit)
+                .transform_to(GCRS(obstime=t_emit))
+                .cartesian.xyz.to_value(u.km)
+            )
+            tau_s = float(np.linalg.norm(sat_gcrs - obs_xyz)) / _C_KM_PER_S
+
     topo_vec = sat_gcrs - obs_xyz
-    return unit_vec_to_radec(topo_vec)
+    u_geom = topo_vec / max(float(np.linalg.norm(topo_vec)), 1e-15)
+
+    if aberr_norm == "geometric":
+        return unit_vec_to_radec(u_geom)
+    if aberr_norm == "apparent":
+        v_obs_kms = obs_vel.xyz.to_value(u.km / u.s)
+        u_app = _apply_relativistic_aberration(u_geom, v_obs_kms / _C_KM_PER_S)
+        return unit_vec_to_radec(u_app)
+
+    # "astrometric": WCS star-catalog frame (light-time retarded BCRS direction)
+    _, earth_vel = get_body_barycentric_posvel("earth", obstime)
+    v_earth_kms = earth_vel.xyz.to_value(u.km / u.s)
+    u_astro = _apply_relativistic_aberration(u_geom, -v_earth_kms / _C_KM_PER_S)
+    return unit_vec_to_radec(u_astro)
 
 
 def predict_geo_slot_topocentric_icrs(
@@ -927,6 +1187,8 @@ def predict_geo_slot_topocentric_icrs(
     observer_location: ObserverLocation,
     *,
     ric_offset_km: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    include_light_time: bool = True,
+    aberration_mode: str = "astrometric",
 ) -> tuple[float, float]:
     """Predict topocentric ICRS ``(ra_deg, dec_deg)`` for a nominal GEO slot (+ optional RIC offset)."""
     lam = math.radians(slot.longitude_deg)
@@ -936,10 +1198,18 @@ def predict_geo_slot_topocentric_icrs(
     e_c = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     dr, di, dc = ric_offset_km
     pos_km = GEO_RADIUS_KM * e_r + dr * e_r + di * e_i + dc * e_c
-    return geo_itrs_to_topocentric_icrs(pos_km, jd_obs_utc, observer_location)
+    return geo_itrs_to_topocentric_icrs(
+        pos_km,
+        jd_obs_utc,
+        observer_location,
+        include_light_time=include_light_time,
+        aberration_mode=aberration_mode,
+    )
 
 
 def _point_jd_utc(pt: TrackPoint) -> float | None:
+    if getattr(pt, "is_synthetic_time", False):
+        return None
     if pt.jd_utc is not None:
         return pt.jd_utc
     if pt.jd_mid is not None:
@@ -1036,9 +1306,20 @@ def match_tracks_to_catalog(
             catalog,
             catalog_timesys=cfg.catalog_timesys,
             catalog_time_offset_s=cfg.catalog_time_offset_s,
+            catalog_frame=cfg.catalog_frame,
+            catalog_aberration_mode=cfg.catalog_aberration_mode,
             observer_location=observer_location,
         )
     )
+
+    if loaded.mode == "ephemeris":
+        _validate_ephemeris_frame_and_aberration(
+            cfg.catalog_frame, cfg.catalog_aberration_mode
+        )
+        for series in loaded.ephemerides:
+            _validate_ephemeris_frame_and_aberration(
+                series.coord_frame, cfg.catalog_aberration_mode
+            )
 
     warnings_list = list(tracking_result.warnings)
     warnings_list.extend(loaded.warnings)
@@ -1046,6 +1327,19 @@ def match_tracks_to_catalog(
     tracks = list(tracking_result.tracks)
     if not tracks:
         return tracking_result, {}
+
+    synth_tracks: set[str] = set()
+    for trk in tracks:
+        if any(
+            getattr(pt, "is_synthetic_time", False)
+            or (pt.jd_utc is None and pt.jd_mid is None)
+            for pt in trk.points
+        ):
+            synth_tracks.add(trk.track_id)
+            warnings_list.append(
+                f"Track {trk.track_id} contains synthetic or missing observation timestamp(s); "
+                "excluding synthetic-epoch points from catalog O-C matching."
+            )
 
     if loaded.mode == "ephemeris":
         if not loaded.ephemerides:
@@ -1059,6 +1353,7 @@ def match_tracks_to_catalog(
         cache: dict[tuple[int, int], TrackPrediction] = {}
 
         for ti, trk in enumerate(tracks):
+            q_flags = ("synthetic_time_excluded",) if trk.track_id in synth_tracks else ()
             for ci, series in enumerate(loaded.ephemerides):
                 preds: list[tuple[float, float] | None] = []
                 for pt in trk.points:
@@ -1085,6 +1380,8 @@ def match_tracks_to_catalog(
                         o_c_dec_arcsec=ddec,
                         o_c_sep_arcsec=dsep,
                         o_c_rms_arcsec=rms,
+                        match_quality="ephemeris_exact",
+                        quality_flags=q_flags,
                     )
 
         row_ind, col_ind = linear_sum_assignment(cost)
@@ -1098,7 +1395,12 @@ def match_tracks_to_catalog(
         for ti, trk in enumerate(tracks):
             mp = matched_map.get(ti)
             if mp is None:
-                new_tracks.append(trk)
+                if trk.track_id in synth_tracks:
+                    new_tracks.append(
+                        replace(trk, quality_flags=("synthetic_time_excluded",))
+                    )
+                else:
+                    new_tracks.append(trk)
                 continue
             matched_preds[trk.track_id] = mp
             new_pts = tuple(
@@ -1119,6 +1421,8 @@ def match_tracks_to_catalog(
                     matched_norad_id=mp.norad_id,
                     match_mode=mp.match_mode,
                     o_c_rms_arcsec=mp.o_c_rms_arcsec,
+                    match_quality=mp.match_quality,
+                    quality_flags=mp.quality_flags,
                 )
             )
 
@@ -1143,18 +1447,33 @@ def match_tracks_to_catalog(
     n_cand = len(candidates)
     cost = np.full((n_trk, n_cand), _LARGE_COST, dtype=np.float64)
     cache = {}
+    cand_meta: dict[tuple[int, int], tuple[PrimaryGeoSlot, ConjunctionEvent | None, float | None]] = {}
+    neg_ric_rms_by_pair: dict[tuple[int, int], float] = {}
+    pos_ric_rms_by_pair: dict[tuple[int, int], float] = {}
 
     for ti, trk in enumerate(tracks):
         for ci, (label, norad_id, slot, ev) in enumerate(candidates):
             preds: list[tuple[float, float] | None] = []
+            preds_neg: list[tuple[float, float] | None] = []
+            check_neg = (
+                ev is not None
+                and math.sqrt(
+                    ev.radial_km**2 + ev.in_track_km**2 + ev.cross_track_km**2
+                )
+                > 0.5
+            )
             for pt in trk.points:
                 t_utc = _point_jd_utc(pt)
                 if t_utc is None:
                     preds.append(None)
+                    if check_neg:
+                        preds_neg.append(None)
                     continue
                 if ev is not None:
                     if abs(t_utc - ev.tca_jd_utc) > tca_win_days:
                         preds.append(None)
+                        if check_neg:
+                            preds_neg.append(None)
                         continue
                     ric = (ev.radial_km, ev.in_track_km, ev.cross_track_km)
                     preds.append(
@@ -1162,14 +1481,27 @@ def match_tracks_to_catalog(
                             slot, t_utc, observer_location, ric_offset_km=ric
                         )
                     )
+                    if check_neg:
+                        neg_ric = (-ev.radial_km, -ev.in_track_km, -ev.cross_track_km)
+                        preds_neg.append(
+                            predict_geo_slot_topocentric_icrs(
+                                slot, t_utc, observer_location, ric_offset_km=neg_ric
+                            )
+                        )
                 else:
                     preds.append(
                         predict_geo_slot_topocentric_icrs(slot, t_utc, observer_location)
                     )
             dra, ddec, dsep, rms = _compute_residuals(trk, preds)
+            if rms is not None:
+                pos_ric_rms_by_pair[(ti, ci)] = rms
+            if check_neg:
+                _, _, _, rms_neg = _compute_residuals(trk, preds_neg)
+                if rms_neg is not None:
+                    neg_ric_rms_by_pair[(ti, ci)] = rms_neg
             if rms is not None and rms <= gate:
-                # Slight tie-break preference for concrete TCA events only if closer than slot
                 cost[ti, ci] = rms
+                cand_meta[(ti, ci)] = (slot, ev, rms)
                 cache[(ti, ci)] = TrackPrediction(
                     track_id=trk.track_id,
                     object_name=label,
@@ -1180,21 +1512,141 @@ def match_tracks_to_catalog(
                     o_c_dec_arcsec=ddec,
                     o_c_sep_arcsec=dsep,
                     o_c_rms_arcsec=rms,
+                    match_quality="conjunction_approx",
                 )
 
     row_ind, col_ind = linear_sum_assignment(cost)
     matched_preds = {}
     new_tracks = []
-    matched_map = {
-        int(r): cache[(int(r), int(c))]
+    matched_idx_map = {
+        int(r): int(c)
         for r, c in zip(row_ind, col_ind, strict=True)
         if cost[r, c] < _LARGE_COST * 0.5 and (int(r), int(c)) in cache
     }
+
+    # Check opposite-sign RIC suspicion even when +RIC missed gate or matched slot instead
+    sign_suspect_tracks: set[int] = set()
     for ti, trk in enumerate(tracks):
-        mp = matched_map.get(ti)
-        if mp is None:
-            new_tracks.append(trk)
+        for ci, (label, _, slot, ev) in enumerate(candidates):
+            if ev is None:
+                continue
+            rms_neg = neg_ric_rms_by_pair.get((ti, ci))
+            rms_pos = pos_ric_rms_by_pair.get((ti, ci))
+            if rms_neg is not None and rms_neg <= gate:
+                if rms_pos is None or (rms_neg + 10.0 < rms_pos and rms_neg < 0.7 * rms_pos):
+                    sign_suspect_tracks.add(ti)
+                    pos_txt = f"{rms_pos:.1f}\"" if rms_pos is not None else "unmatched"
+                    warnings_list.append(
+                        f"Track {trk.track_id}: inverted RIC (-R, -I, -C) for "
+                        f"{ev.secondary_name} yields much lower O-C RMS ({rms_neg:.1f}\" vs "
+                        f"{pos_txt}); verify workbook RIC sign convention."
+                    )
+
+    for ti, trk in enumerate(tracks):
+        ci_win = matched_idx_map.get(ti)
+        if ci_win is None:
+            unmatched_flags: list[str] = []
+            if trk.track_id in synth_tracks:
+                unmatched_flags.append("synthetic_time_excluded")
+            if ti in sign_suspect_tracks:
+                unmatched_flags.append("ric_sign_suspect")
+            if unmatched_flags:
+                new_tracks.append(replace(trk, quality_flags=tuple(unmatched_flags)))
+            else:
+                new_tracks.append(trk)
             continue
+
+        base_mp = cache[(ti, ci_win)]
+        slot, ev, _ = cand_meta[(ti, ci_win)]
+        flags: list[str] = ["conjunction_approx"]
+        if trk.track_id in synth_tracks:
+            flags.append("synthetic_time_excluded")
+
+        if slot.box_tol_deg is not None and slot.box_tol_deg > 0.0:
+            box_arcsec = slot.box_tol_deg * 3600.0 * (GEO_RADIUS_KM / 37500.0)
+            flags.append("slot_box_uncertainty")
+            warnings_list.append(
+                f"Track {trk.track_id} matched in Mode 2 (conjunction_approx): nominal slot "
+                f"{slot.name} has ±{slot.box_tol_deg:.2f}° (~±{box_arcsec:.0f}\") "
+                "station-keeping box uncertainty (O-C reflects nominal model uncertainty)."
+            )
+        else:
+            flags.append("nominal_slot_approx")
+            warnings_list.append(
+                f"Track {trk.track_id} matched in Mode 2 (conjunction_approx) against "
+                f"nominal 0°-inclination GEO slot {slot.name} without station-keeping ephemeris."
+            )
+
+        valid_times = [t_u for t_u in (_point_jd_utc(p) for p in trk.points) if t_u is not None]
+        t_ref = valid_times[len(valid_times) // 2] if valid_times else None
+        ambig_thresh = min(
+            gate,
+            max(120.0, ((slot.box_tol_deg or 0.05) * 3600.0 * (GEO_RADIUS_KM / 37500.0))),
+        )
+
+        if ev is not None:
+            if valid_times:
+                max_dt_tca_s = max(abs((t_u - ev.tca_jd_utc) * 86400.0) for t_u in valid_times)
+                if max_dt_tca_s > 60.0:
+                    flags.append("large_tca_offset")
+                    warnings_list.append(
+                        f"Track {trk.track_id} observed up to |t - TCA| = {max_dt_tca_s:.1f}s "
+                        f"from {ev.secondary_name} TCA; static TCA RIC offset lacks relative "
+                        "velocity propagation."
+                    )
+            if ev.ric_distance_mismatch:
+                flags.append("ric_min_distance_mismatch")
+            if t_ref is not None:
+                p_ra, p_dec = predict_geo_slot_topocentric_icrs(slot, t_ref, observer_location)
+                e_ra, e_dec = predict_geo_slot_topocentric_icrs(
+                    slot,
+                    t_ref,
+                    observer_location,
+                    ric_offset_km=(ev.radial_km, ev.in_track_km, ev.cross_track_km),
+                )
+                ps_sep = angular_separation_arcsec(p_ra, p_dec, e_ra, e_dec)
+                if ps_sep <= ambig_thresh:
+                    flags.append("primary_secondary_ambiguous")
+                    warnings_list.append(
+                        f"Track {trk.track_id}: primary {slot.name} and secondary "
+                        f"{ev.secondary_name} separation ({ps_sep:.1f}\") lies within "
+                        "nominal slot uncertainty/gate."
+                    )
+        elif t_ref is not None:
+            for _, _, other_slot, other_ev in candidates:
+                if (
+                    other_ev is not None
+                    and other_slot.name.upper() == slot.name.upper()
+                    and abs(t_ref - other_ev.tca_jd_utc) <= tca_win_days
+                ):
+                    p_ra, p_dec = predict_geo_slot_topocentric_icrs(
+                        slot, t_ref, observer_location
+                    )
+                    e_ra, e_dec = predict_geo_slot_topocentric_icrs(
+                        slot,
+                        t_ref,
+                        observer_location,
+                        ric_offset_km=(
+                            other_ev.radial_km,
+                            other_ev.in_track_km,
+                            other_ev.cross_track_km,
+                        ),
+                    )
+                    ps_sep = angular_separation_arcsec(p_ra, p_dec, e_ra, e_dec)
+                    if ps_sep <= ambig_thresh:
+                        flags.append("primary_secondary_ambiguous")
+                        warnings_list.append(
+                            f"Track {trk.track_id}: primary {slot.name} and secondary "
+                            f"{other_ev.secondary_name} separation ({ps_sep:.1f}\") lies "
+                            "within nominal slot uncertainty/gate."
+                        )
+                        break
+
+        if ti in sign_suspect_tracks:
+            flags.append("ric_sign_suspect")
+
+        q_tuple = tuple(dict.fromkeys(flags))
+        mp = replace(base_mp, quality_flags=q_tuple)
         matched_preds[trk.track_id] = mp
         new_pts = tuple(
             replace(
@@ -1214,6 +1666,8 @@ def match_tracks_to_catalog(
                 matched_norad_id=mp.norad_id,
                 match_mode=mp.match_mode,
                 o_c_rms_arcsec=mp.o_c_rms_arcsec,
+                match_quality=mp.match_quality,
+                quality_flags=mp.quality_flags,
             )
         )
 

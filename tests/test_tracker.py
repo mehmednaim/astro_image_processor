@@ -465,3 +465,66 @@ def test_long_arc_nt_geo_constant_declination_prior() -> None:
     assert len(res.tracks) == 1
     assert [p.detection_id for p in res.tracks[0].points] == ["T5B", "T5B_1"]
     assert res.tracks[0].kinematic_class == "geo_stationary_like"
+
+
+def test_layer1b_protects_nt_geo_crossing_star_and_enforces_cluster_spread() -> None:
+    """O3: NT point GEO crossing a stationary star must not be swallowed, and chained slow movers survive."""
+    jd0 = 2461400.5
+    dt_s = 10.0
+    star_ra = 260.0 + (SIDEREAL_RATE_ARCSEC_PER_SEC * 10.0) / 3600.0  # GEO reaches star at k=1!
+    star_dec = -6.2
+
+    nt_frames: list[FrameTrackingInput] = []
+    for k in range(3):
+        t = jd0 + k * dt_s / 86400.0
+        elapsed = k * dt_s
+        name = f"NT_CROSS_{k}.fit"
+        geo_ra = 260.0 + (SIDEREAL_RATE_ARCSEC_PER_SEC * elapsed) / 3600.0
+        dets = [
+            # Round NT GEO point source (at k=1 it lands right on star_ra, star_dec!)
+            _make_det(
+                name, f"GEO_{k}", t, 1000.0, 1000.0, geo_ra, star_dec,
+                shape_class="point", object_class="target", snr=50.0,
+            ),
+        ]
+        # Background star streak present in k=0 and k=2 (blended/occulted at k=1)
+        if k in (0, 2):
+            dets.append(
+                _make_det(
+                    name, f"STAR_{k}", t, 1150.0 - 150.0 * k, 1000.0, star_ra, star_dec,
+                    a=21.6, b=1.5, theta_deg=0.0, shape_class="streak", object_class="star",
+                )
+            )
+        nt_frames.append(_make_frame_input(name, t, dets, mode=TrackingMode.NO_TRACKING))
+
+    res_nt = track_frames(nt_frames, config=TrackingConfig(), emit_warnings=False)
+    assert len(res_nt.tracks) == 1
+    assert [p.detection_id for p in res_nt.tracks[0].points] == ["GEO_0", "GEO_1", "GEO_2"]
+    rejected_ids = {r.detection_id for r in res_nt.star_rejections}
+    assert {"STAR_0", "STAR_2"}.issubset(rejected_ids)
+    assert "GEO_1" not in rejected_ids
+
+    # TO slow mover stepping 2.2"/frame (< 4.0" pair tol) over 4 frames (total span 6.6" > 1.25 * 4.0")
+    # must NOT be chained into celestial_stationary!
+    to_frames: list[FrameTrackingInput] = []
+    for k in range(4):
+        t = jd0 + k * dt_s / 86400.0
+        name = f"TO_SLOW_{k}.fit"
+        mover_ra = 180.0 + (2.2 * k) / 3600.0
+        dets = [
+            _make_det(
+                name, f"SLOW_{k}", t, 500.0 + 2.2 * k, 500.0, mover_ra, 0.0,
+                shape_class="point", object_class="target", mode=TrackingMode.TRACKING_ON,
+            ),
+        ]
+        to_frames.append(_make_frame_input(name, t, dets, mode=TrackingMode.TRACKING_ON, dom_angle=None))
+
+    res_to = track_frames(
+        to_frames,
+        config=TrackingConfig(star_celestial_tol_arcsec=4.0, star_wcs_rms_multiplier=1.0),
+        emit_warnings=False,
+    )
+    assert len(res_to.tracks) == 1
+    assert len(res_to.tracks[0].points) == 4
+    assert not any("celestial_stationary" in r.reasons for r in res_to.star_rejections)
+

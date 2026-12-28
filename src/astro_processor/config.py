@@ -164,6 +164,8 @@ class CatalogMatchingConfig:
     max_extrapolation_s: float = 120.0
     catalog_timesys: str = "UTC"
     catalog_time_offset_s: float = 0.0
+    catalog_frame: str = "topocentric_icrs"
+    catalog_aberration_mode: str = "astrometric"
     prefer_sp_over_tle: bool = True
 
 
@@ -478,6 +480,10 @@ def load_config(
         max_extrapolation_s=float(catalog_cfg.get("max_extrapolation_s", 120.0)),
         catalog_timesys=str(catalog_cfg.get("catalog_timesys", "UTC")),
         catalog_time_offset_s=float(catalog_cfg.get("catalog_time_offset_s", 0.0)),
+        catalog_frame=str(catalog_cfg.get("catalog_frame", "topocentric_icrs")),
+        catalog_aberration_mode=str(
+            catalog_cfg.get("catalog_aberration_mode", "astrometric")
+        ),
         prefer_sp_over_tle=bool(catalog_cfg.get("prefer_sp_over_tle", True)),
     )
 

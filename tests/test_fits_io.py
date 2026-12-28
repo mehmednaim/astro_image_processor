@@ -299,3 +299,46 @@ def test_date_creation_excluded_time_obs_combined_and_timing_precedence(
     meta_jdmid = read_fits_metadata(jd_mid_hdr_path)
     assert meta_jdmid.jd_mid_source == "jd_mid"
     assert meta_jdmid.jd_mid == pytest.approx(2461218.271122685, abs=1e-9)
+
+
+def test_gps_timesys_consistent_across_string_and_numeric_headers(
+    tmp_path: Path,
+) -> None:
+    from astropy.time import Time
+
+    from astro_processor.fits_io import jd_to_astropy_time
+
+    # 2026-12-25T10:00:00 UTC == 10:00:37 TAI == 10:00:18 GPS (since GPS = TAI - 19 s).
+    # With EXPTIME = 10 s, midpoint is 2026-12-25T10:00:05 UTC (10:00:23 GPS).
+    t_start_utc = Time("2026-12-25T10:00:00", scale="utc")
+    t_mid_utc = Time("2026-12-25T10:00:05", scale="utc")
+    gps_start_jd = float(Time("2026-12-25T10:00:18", scale="tai").jd)
+    gps_start_mjd = gps_start_jd - 2400000.5
+    gps_mid_jd = float(Time("2026-12-25T10:00:23", scale="tai").jd)
+    gps_mid_mjd = gps_mid_jd - 2400000.5
+
+    cases = [
+        {"TIMESYS": "GPS", "DATE-OBS": "2026-12-25T10:00:18", "EXPTIME": 10.0},
+        {"TIMESYS": "GPS", "MJD-OBS": gps_start_mjd, "EXPTIME": 10.0},
+        {"TIMESYS": "GPS", "JD": gps_start_jd, "EXPTIME": 10.0},
+        {"TIMESYS": "GPS", "MJD-AVG": gps_mid_mjd, "EXPTIME": 10.0},
+        {"TIMESYS": "GPS", "JD-MID": gps_mid_jd, "EXPTIME": 10.0},
+        # Combined DATE-OBS + JD in GPS must agree without false 19s warning
+        {
+            "TIMESYS": "GPS",
+            "DATE-OBS": "2026-12-25T10:00:18",
+            "JD": gps_start_jd,
+            "EXPTIME": 10.0,
+        },
+    ]
+    for idx, cards in enumerate(cases):
+        fpath = _write_synthetic_fits(tmp_path / f"gps_{idx}.fit", header_cards=cards)
+        meta = read_fits_metadata(fpath, emit_warnings=False)
+        assert meta.timesys == "GPS"
+        assert meta.timing_warnings == ()
+        assert meta.jd is not None and meta.jd_mid is not None
+        t_conv_start = jd_to_astropy_time(meta.jd, meta.timesys)
+        t_conv_mid = jd_to_astropy_time(meta.jd_mid, meta.timesys)
+        assert abs((t_conv_start.utc - t_start_utc).sec) < 1e-4
+        assert abs((t_conv_mid.utc - t_mid_utc).sec) < 1e-4
+

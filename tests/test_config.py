@@ -46,6 +46,8 @@ def test_default_config_uses_relative_project_paths(monkeypatch) -> None:
     assert cfg.tracking.max_missed_frames == 2
     assert cfg.tracking.track_id_prefix == "TRK"
     assert cfg.catalog_matching.catalog_path is None
+    assert cfg.catalog_matching.catalog_frame == "topocentric_icrs"
+    assert cfg.catalog_matching.catalog_aberration_mode == "astrometric"
     assert cfg.catalog_matching.prefer_sp_over_tle is True
     assert cfg.astrometry.index_dir == (root / "data" / "astrometry_indexes").resolve()
     assert cfg.astrometry.solve_field_bin == "solve-field"

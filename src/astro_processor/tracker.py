@@ -244,6 +244,7 @@ class TrackPoint:
     o_c_ra_arcsec: float | None = None
     o_c_dec_arcsec: float | None = None
     o_c_sep_arcsec: float | None = None
+    is_synthetic_time: bool = False
 
     def to_pod_record(self) -> dict[str, Any]:
         """Serialize point to a flat dictionary matching ``POD_CSV_COLUMNS``."""
@@ -299,6 +300,8 @@ class Track:
     matched_norad_id: str | None = None
     match_mode: str | None = None
     o_c_rms_arcsec: float | None = None
+    match_quality: str | None = None
+    quality_flags: tuple[str, ...] = ()
 
     def to_summary_dict(self) -> dict[str, Any]:
         """Serialize track-level metadata to a JSON-ready dictionary."""
@@ -332,6 +335,8 @@ class Track:
             "matched_object": self.matched_object,
             "matched_norad_id": self.matched_norad_id,
             "match_mode": self.match_mode,
+            "match_quality": self.match_quality,
+            "quality_flags": list(self.quality_flags),
             "o_c_rms_arcsec": (
                 round(self.o_c_rms_arcsec, 4)
                 if self.o_c_rms_arcsec is not None
@@ -419,6 +424,7 @@ class _DetNode:
     wcs_rms_arcsec: float | None
     u_vec: np.ndarray | None
     reasons: set[str]
+    is_synthetic_time: bool = False
 
 
 @dataclass
@@ -431,6 +437,7 @@ class _FrameState:
     expected_streak_len_px: float | None
     expected_streak_angle_deg: float | None
     nodes: list[_DetNode]
+    is_synthetic_time: bool = False
 
 
 def _normalize_frame_inputs(
@@ -453,14 +460,17 @@ def _normalize_frame_inputs(
     return normalized
 
 
-def _frame_jd_utc(det_res: FrameDetectionResult, fallback_idx: int) -> tuple[float, str | None]:
+def _frame_jd_utc(
+    det_res: FrameDetectionResult, fallback_idx: int
+) -> tuple[float, bool, str | None]:
     meta = det_res.metadata
     ref_jd = meta.jd_mid if meta.jd_mid is not None else meta.jd
     if ref_jd is not None:
         t = jd_to_astropy_time(ref_jd, meta.timesys)
-        return float(t.utc.jd), None
+        return float(t.utc.jd), False, None
     return (
         2451545.0 + fallback_idx * 10.0 / 86400.0,
+        True,
         f"Frame {meta.path.name} has no jd_mid/jd; assigning synthetic 10s cadence ordering.",
     )
 
@@ -673,7 +683,7 @@ def _classify_stars_and_candidates(
     Inspects ALL detections (not only ``object_class == "target"``) so non-sidereal
     streaks (GTO/MEO/LEO) and rescued moving star-like streaks are preserved.
     """
-    all_wcs_nodes: list[_DetNode] = []
+    star_cluster_nodes: list[_DetNode] = []
 
     # Layer 1a: astrometry.net .corr catalog star match
     for fs in frame_states:
@@ -684,14 +694,14 @@ def _classify_stars_and_candidates(
         )
         for node in fs.nodes:
             if node.det.ra_deg is not None and node.det.dec_deg is not None:
-                all_wcs_nodes.append(node)
-                if corr_stars:
-                    is_nt_point = (
-                        node.mode == TrackingMode.NO_TRACKING
-                        and node.det.shape_class == "point"
-                    )
-                    # Do not drop round NT point sources (e.g. GEO crossing a catalog star)
-                    if not is_nt_point:
+                is_nt_point = (
+                    node.mode == TrackingMode.NO_TRACKING
+                    and node.det.shape_class == "point"
+                )
+                # Do not drop round NT point sources (e.g. GEO crossing a catalog/field star)
+                if not is_nt_point:
+                    star_cluster_nodes.append(node)
+                    if corr_stars:
                         for s_ra, s_dec in corr_stars:
                             sep = angular_separation_arcsec(
                                 node.det.ra_deg, node.det.dec_deg, s_ra, s_dec
@@ -701,7 +711,7 @@ def _classify_stars_and_candidates(
                                 break
 
     # Layer 1b: Cross-frame celestial stationarity clustering (Union-Find)
-    n_wcs = len(all_wcs_nodes)
+    n_wcs = len(star_cluster_nodes)
     if n_wcs >= 2 and cfg.min_stationary_frames_for_star >= 2:
         parent = list(range(n_wcs))
 
@@ -717,13 +727,13 @@ def _classify_stars_and_candidates(
                 parent[rb] = ra
 
         for i in range(n_wcs):
-            ni = all_wcs_nodes[i]
+            ni = star_cluster_nodes[i]
             ra_i = ni.det.ra_deg
             dec_i = ni.det.dec_deg
             if ra_i is None or dec_i is None:
                 continue
             for j in range(i + 1, n_wcs):
-                nj = all_wcs_nodes[j]
+                nj = star_cluster_nodes[j]
                 if ni.frame_idx == nj.frame_idx:
                     continue
                 ra_j = nj.det.ra_deg
@@ -737,27 +747,92 @@ def _classify_stars_and_candidates(
                     _union(i, j)
 
         clusters: dict[int, list[_DetNode]] = defaultdict(list)
-        for i, node in enumerate(all_wcs_nodes):
+        for i, node in enumerate(star_cluster_nodes):
             clusters[_find(i)].append(node)
 
         for members in clusters.values():
             distinct_frames = {m.frame_idx for m in members}
             if len(distinct_frames) < cfg.min_stationary_frames_for_star:
                 continue
-            ordered = sorted(members, key=lambda m: m.jd_utc)
-            first_m, last_m = ordered[0], ordered[-1]
-            span_tol = _pair_star_tol_arcsec(
-                first_m.wcs_rms_arcsec, last_m.wcs_rms_arcsec, cfg
-            )
-            span_sep = angular_separation_arcsec(
-                first_m.det.ra_deg,  # type: ignore[arg-type]
-                first_m.det.dec_deg,  # type: ignore[arg-type]
-                last_m.det.ra_deg,  # type: ignore[arg-type]
-                last_m.det.dec_deg,  # type: ignore[arg-type]
-            )
-            # Reject chaining of very slow monotonically drifting objects as stationary stars
-            if span_sep <= 1.75 * span_tol:
-                for m in members:
+
+            # Keep at most one detection per frame (closest to spherical centroid) so a
+            # moving object passing near a stationary star in one frame is not swallowed.
+            u_vecs = [m.u_vec for m in members if m.u_vec is not None]
+            if len(u_vecs) < cfg.min_stationary_frames_for_star:
+                continue
+            u_mean = np.sum(u_vecs, axis=0)
+            c_ra, c_dec = unit_vec_to_radec(u_mean)
+
+            by_frame_best: dict[int, _DetNode] = {}
+            for m in members:
+                if m.det.ra_deg is None or m.det.dec_deg is None:
+                    continue
+                prev = by_frame_best.get(m.frame_idx)
+                if prev is None:
+                    by_frame_best[m.frame_idx] = m
+                else:
+                    d_new = angular_separation_arcsec(m.det.ra_deg, m.det.dec_deg, c_ra, c_dec)
+                    d_old = angular_separation_arcsec(
+                        prev.det.ra_deg, prev.det.dec_deg, c_ra, c_dec  # type: ignore[arg-type]
+                    )
+                    if d_new < d_old:
+                        by_frame_best[m.frame_idx] = m
+
+            core = list(by_frame_best.values())
+            # Iteratively prune radial outliers relative to the spherical centroid
+            while len(core) >= cfg.min_stationary_frames_for_star:
+                c_vecs = [m.u_vec for m in core if m.u_vec is not None]
+                if len(c_vecs) < cfg.min_stationary_frames_for_star:
+                    core = []
+                    break
+                c_ra, c_dec = unit_vec_to_radec(np.sum(c_vecs, axis=0))
+                rms_vals = [
+                    m.wcs_rms_arcsec
+                    for m in core
+                    if m.wcs_rms_arcsec is not None and m.wcs_rms_arcsec > 0.0
+                ]
+                med_rms = float(np.median(rms_vals)) if rms_vals else None
+                worst_idx = -1
+                worst_excess = 0.0
+                for idx_m, m in enumerate(core):
+                    rad_tol = _pair_star_tol_arcsec(m.wcs_rms_arcsec, med_rms, cfg)
+                    rad_sep = angular_separation_arcsec(
+                        m.det.ra_deg, m.det.dec_deg, c_ra, c_dec  # type: ignore[arg-type]
+                    )
+                    if rad_sep > rad_tol and (rad_sep - rad_tol) > worst_excess:
+                        worst_excess = rad_sep - rad_tol
+                        worst_idx = idx_m
+                if worst_idx >= 0:
+                    core.pop(worst_idx)
+                else:
+                    break
+
+            if len(core) < cfg.min_stationary_frames_for_star:
+                continue
+
+            # Enforce all-pairs intra-cluster spread consistency (not just first-vs-last)
+            spread_consistent = True
+            for i_c in range(len(core)):
+                mi = core[i_c]
+                for j_c in range(i_c + 1, len(core)):
+                    mj = core[j_c]
+                    p_tol = _pair_star_tol_arcsec(
+                        mi.wcs_rms_arcsec, mj.wcs_rms_arcsec, cfg
+                    )
+                    p_sep = angular_separation_arcsec(
+                        mi.det.ra_deg,  # type: ignore[arg-type]
+                        mi.det.dec_deg,  # type: ignore[arg-type]
+                        mj.det.ra_deg,  # type: ignore[arg-type]
+                        mj.det.dec_deg,  # type: ignore[arg-type]
+                    )
+                    if p_sep > 1.25 * p_tol:
+                        spread_consistent = False
+                        break
+                if not spread_consistent:
+                    break
+
+            if spread_consistent:
+                for m in core:
                     m.reasons.add("celestial_stationary")
 
     # Layer 2: NT sidereal streak morphology + moving-streak rescue
@@ -1210,7 +1285,11 @@ def _compute_kinematics(
 ) -> tuple[str, float | None, float | None, float | None, float | None]:
     """Compute weighted sky angular rates and Earth-fixed drift kinematic label."""
     sky_nodes = [
-        n for n in nodes if n.det.ra_deg is not None and n.det.dec_deg is not None
+        n
+        for n in nodes
+        if n.det.ra_deg is not None
+        and n.det.dec_deg is not None
+        and not n.is_synthetic_time
     ]
     if len(sky_nodes) < 2:
         return "unknown", None, None, None, None
@@ -1305,14 +1384,16 @@ def track_frames(
 
     normalized = _normalize_frame_inputs(frames)
     # Sort chronologically by UTC mid-exposure JD, then filename
-    sortable: list[tuple[float, str, FrameTrackingInput, str | None]] = []
+    sortable: list[tuple[float, str, FrameTrackingInput, bool, str | None]] = []
     for idx, inp in enumerate(normalized):
-        jd_utc, t_warn = _frame_jd_utc(inp.detection_result, idx)
-        sortable.append((jd_utc, inp.detection_result.metadata.path.name, inp, t_warn))
+        jd_utc, is_synth, t_warn = _frame_jd_utc(inp.detection_result, idx)
+        sortable.append(
+            (jd_utc, inp.detection_result.metadata.path.name, inp, is_synth, t_warn)
+        )
     sortable.sort(key=lambda item: (item[0], item[1]))
 
     frame_states: list[_FrameState] = []
-    for f_idx, (jd_utc, _, inp, t_warn) in enumerate(sortable):
+    for f_idx, (jd_utc, _, inp, is_synth, t_warn) in enumerate(sortable):
         if t_warn is not None:
             warnings_list.append(t_warn)
         det_res = inp.detection_result
@@ -1343,6 +1424,7 @@ def track_frames(
                     wcs_rms_arcsec=wcs_rms,
                     u_vec=u_vec,
                     reasons=set(),
+                    is_synthetic_time=is_synth,
                 )
             )
         frame_states.append(
@@ -1355,6 +1437,7 @@ def track_frames(
                 expected_streak_len_px=None,
                 expected_streak_angle_deg=None,
                 nodes=nodes,
+                is_synthetic_time=is_synth,
             )
         )
 
@@ -1411,7 +1494,7 @@ def track_frames(
                 frame_index=n.frame_idx,
                 detection_id=n.det.detection_id,
                 jd_mid=n.jd_mid,
-                jd_utc=n.jd_utc,
+                jd_utc=None if n.is_synthetic_time else n.jd_utc,
                 timesys=n.timesys,
                 ra_deg=n.det.ra_deg,
                 dec_deg=n.det.dec_deg,
@@ -1427,6 +1510,7 @@ def track_frames(
                 wcs_rms_arcsec=n.wcs_rms_arcsec,
                 near_edge=n.det.near_edge,
                 is_saturated=n.det.is_saturated,
+                is_synthetic_time=n.is_synthetic_time,
             )
             for n in nodes
         )

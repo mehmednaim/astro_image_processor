@@ -6,6 +6,7 @@ import re
 import warnings as py_warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -368,19 +369,50 @@ def parse_site_angle_deg(
         return None
 
 
-def jd_to_astropy_time(jd_value: float, timesys: str = "UTC") -> Time:
-    """Convert a Julian Date in the given ``TIMESYS`` label to an ``astropy.time.Time``.
+def resolve_timesys_scale(timesys: str | None) -> tuple[str, str, float, bool]:
+    """Resolve a ``TIMESYS`` label into ``(normalized_label, astropy_scale, offset_s, recognized)``.
 
-    Note: ``FitsMetadata`` stores ``GPS`` timestamps already shifted by ``+19 s`` into
-    the ``tai`` scale when derived from ``DATE-OBS`` / ``DATE-AVG``; if ``timesys`` is
-    explicitly ``"GPS"`` we map to ``"tai"`` (matching ``_TIMESYS_SCALE_MAP``).
+    For ``GPS`` time (``GPS = TAI - 19 s``), ``astropy_scale`` is ``"tai"`` and ``offset_s``
+    is ``+19.0`` seconds (``TAI = GPS + 19 s``).
     """
-    key = (timesys or "UTC").strip().upper()
+    if timesys is None or not str(timesys).strip():
+        return "UTC", "utc", 0.0, True
+    key = str(timesys).strip().upper()
     if key in _TIMESYS_SCALE_MAP:
-        _, scale, _ = _TIMESYS_SCALE_MAP[key]
+        label, scale, offset_s = _TIMESYS_SCALE_MAP[key]
+        return label, scale, offset_s, True
+    return "UTC", "utc", 0.0, False
+
+
+def jd_to_astropy_time(jd_value: float, timesys: str = "UTC") -> Time:
+    """Convert a Julian Date expressed in ``timesys`` into an ``astropy.time.Time``.
+
+    Applies the ``TAI = GPS + 19 s`` shift whenever ``timesys`` is ``"GPS"`` so both
+    FITS numeric/string metadata (``MJD-OBS``, ``JD``, ``MJD-AVG``, ``JD-MID``,
+    ``DATE-OBS``, ``DATE-AVG``) and external catalog JD/MJD columns share an exact
+    conversion to physical ``Time``.
+    """
+    _, scale, offset_s, _ = resolve_timesys_scale(timesys)
+    t = Time(float(jd_value), format="jd", scale=scale)
+    if offset_s != 0.0:
+        t = t + offset_s * u.s
+    return t
+
+
+def timesys_to_astropy_time(value: str | datetime, timesys: str = "UTC") -> Time:
+    """Convert an ISO string or ``datetime`` expressed in ``timesys`` into an ``astropy.time.Time``."""
+    _, scale, offset_s, _ = resolve_timesys_scale(timesys)
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            iso_str = value.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+        else:
+            iso_str = value.isoformat()
+        t = Time(iso_str, scale=scale)
     else:
-        scale = "utc"
-    return Time(float(jd_value), format="jd", scale=scale)
+        t = Time(str(value).strip(), scale=scale)
+    if offset_s != 0.0:
+        t = t + offset_s * u.s
+    return t
 
 
 def _compute_jd_and_mid(
@@ -389,9 +421,8 @@ def _compute_jd_and_mid(
     exptime_s: float | None,
     *,
     astropy_scale: str = "utc",
-    offset_s: float = 0.0,
 ) -> tuple[float | None, float | None, str | None, list[str]]:
-    """Compute exposure-start JD and mid-exposure JD (jd_mid) with provenance and warnings.
+    """Compute exposure-start JD and mid-exposure JD (jd_mid) in the header's native ``TIMESYS``.
 
     Precedence:
     - For ``jd`` (start): full ``DATE-OBS`` > ``MJD-OBS`` > ``JD`` > date-only ``DATE-OBS``.
@@ -405,7 +436,7 @@ def _compute_jd_and_mid(
     jd_date_obs: float | None = None
     jd_date_only: float | None = None
     if date_obs is not None:
-        parsed_t = _parse_astropy_time(date_obs, astropy_scale, offset_s)
+        parsed_t = _parse_astropy_time(date_obs, astropy_scale, 0.0)
         if parsed_t is not None:
             if _has_time_of_day(date_obs):
                 t_date_obs = parsed_t
@@ -454,7 +485,7 @@ def _compute_jd_and_mid(
 
     date_avg = _to_str(_first_present(header, ("DATE-AVG", "DATE_AVG")))
     if date_avg is not None and _has_time_of_day(date_avg):
-        t_avg = _parse_astropy_time(date_avg, astropy_scale, offset_s)
+        t_avg = _parse_astropy_time(date_avg, astropy_scale, 0.0)
         if t_avg is not None:
             jd_mid = float(t_avg.jd)
             jd_mid_source = "date_avg"
@@ -542,7 +573,7 @@ def _extract_metadata(
     dec_raw = _first_present(header, ("OBJCTDEC", "DEC"))
     ra_str, dec_str, ra_deg, dec_deg = _parse_coordinates(ra_raw, dec_raw)
 
-    timesys_label, astropy_scale, offset_s, ts_warnings = _resolve_timesys(header)
+    timesys_label, astropy_scale, _, ts_warnings = _resolve_timesys(header)
     date_obs = _extract_date_obs(header)
     exptime_s = _to_float(_first_present(header, ("EXPTIME", "EXPOSURE")))
     jd, jd_mid, jd_mid_source, jd_warnings = _compute_jd_and_mid(
@@ -550,7 +581,6 @@ def _extract_metadata(
         date_obs,
         exptime_s,
         astropy_scale=astropy_scale,
-        offset_s=offset_s,
     )
     timing_warnings = tuple([*ts_warnings, *jd_warnings])
 
