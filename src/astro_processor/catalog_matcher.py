@@ -832,6 +832,14 @@ def _parse_ephemeris_rows(
     c_el = _find_header_column(headers, ("el_deg", "el(derece)", "alt_deg", "elevation", "alt", "el"))
 
     use_azel = (c_ra is None or c_dec is None) and (c_az is not None and c_el is not None)
+    if use_azel and aberr_norm == "geometric":
+        azel_geom_warn = (
+            "catalog_aberration_mode='geometric' is not supported for Az/El catalogs "
+            "(Astropy AltAz->ICRS always treats Az/El as observed/apparent horizontal "
+            "coordinates); proceeding with standard AltAz->ICRS conversion."
+        )
+        warnings_list.append(azel_geom_warn)
+        py_warnings.warn(azel_geom_warn, UserWarning, stacklevel=2)
     if (use_azel or aberr_norm == "apparent") and observer_location is None:
         observer_location = resolve_observer_location()
         if use_azel:

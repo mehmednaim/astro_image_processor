@@ -63,6 +63,20 @@ from astro_processor.fits_io import (
     read_fits_metadata,
     scan_fits_directory,
 )
+from astro_processor.pipeline import (
+    FRAME_SUMMARY_CSV_COLUMNS,
+    MATCH_SUMMARY_CSV_COLUMNS,
+    TRACK_SUMMARY_CSV_COLUMNS,
+    FramePipelineSummary,
+    NightCalibrationCache,
+    NightLayout,
+    NightPipelineResult,
+    SessionPipelineResult,
+    discover_night_layout,
+    format_night_summary_table,
+    run_night_pipeline,
+    run_session,
+)
 from astro_processor.preview import save_detection_preview, save_tracking_preview
 from astro_processor.streak_detector import (
     DirectionalStreakResult,
@@ -192,6 +206,18 @@ __all__ = [
     "track_frames",
     "unit_vec_to_radec",
     "wrap_ra_deg",
+    "FRAME_SUMMARY_CSV_COLUMNS",
+    "FramePipelineSummary",
+    "MATCH_SUMMARY_CSV_COLUMNS",
+    "NightCalibrationCache",
+    "NightLayout",
+    "NightPipelineResult",
+    "SessionPipelineResult",
+    "TRACK_SUMMARY_CSV_COLUMNS",
+    "discover_night_layout",
+    "format_night_summary_table",
+    "run_night_pipeline",
+    "run_session",
     "write_stars_xyls",
     "write_xy_flux_xyls",
 ]

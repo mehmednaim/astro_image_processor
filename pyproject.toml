@@ -1,3 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astro-image-processor"
+version = "0.1.0"
+description = "Astronomical FITS image calibration, source detection, WCS solving, multi-frame tracking, and catalog matching pipeline."
+requires-python = ">=3.10"
+
+[project.scripts]
+astro-processor = "astro_processor.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]

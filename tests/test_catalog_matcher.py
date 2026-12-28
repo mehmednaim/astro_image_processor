@@ -650,3 +650,25 @@ def test_d4_synthetic_timestamps_excluded_from_catalog_oc_matching(tmp_path: Pat
     assert "synthetic_time_excluded" in trk.quality_flags
     assert any("synthetic" in w.lower() for w in matched.warnings)
 
+
+def test_azel_catalog_with_geometric_aberration_emits_warning(tmp_path: Path) -> None:
+    """Az/El ephemeris combined with catalog_aberration_mode='geometric' must emit an explicit warning."""
+    cat_path = tmp_path / "azel_ephem.csv"
+    cat_path.write_text(
+        "object,utc,az_deg,el_deg\n"
+        "SAT_AZEL,2026-12-25T10:00:00,165.0,42.5\n"
+        "SAT_AZEL,2026-12-25T10:01:00,165.1,42.5\n",
+        encoding="utf-8",
+    )
+    ankara = ObserverLocation(lat_deg=39.636389, lon_deg=32.804167, elevation_m=1050.0, source="test")
+    with pytest.warns(UserWarning, match="geometric.*Az/El"):
+        cat = load_catalog(
+            cat_path,
+            catalog_frame="altaz",
+            catalog_aberration_mode="geometric",
+            observer_location=ankara,
+        )
+    assert len(cat.ephemerides) == 1
+    assert any("geometric" in w.lower() and "az/el" in w.lower() for w in cat.warnings)
+
+
