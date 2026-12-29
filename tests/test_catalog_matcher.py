@@ -672,3 +672,171 @@ def test_azel_catalog_with_geometric_aberration_emits_warning(tmp_path: Path) ->
     assert any("geometric" in w.lower() and "az/el" in w.lower() for w in cat.warnings)
 
 
+def test_tks_conj_current_format_configuration_and_name_normalization(tmp_path: Path) -> None:
+    """Current TKS_Conj (Configuration + TÜRKSAT-*) matches events regardless of Turkish chars/case/separators."""
+    xlsx_path = tmp_path / "TKS_Conj_current_norm.xlsx"
+    wb = openpyxl.Workbook()
+    ws_sp = wb.active
+    ws_sp.title = "Final_Results_SP"
+    ws_sp.append([xlsx_path.name])
+    ws_sp.append([
+        "TKS", "Sec.Obj.", "NORAD ID", "COSPAR ID", "SP Epoch (UTC)",
+        "Min Distance [km]", "TCA (UTC)", "Radial [km]", "In Track [km]", "Cross Track [km]",
+    ])
+    # ASCII / lowercase / space variant in SP vs accented TÜRKSAT-3A in Configuration
+    ws_sp.append([
+        "turksat 3a", "COSMOS 2500", "40001", "14001A", "24.12.2026 00:00:00",
+        10.0, "25.12.2026 10:00:00", -6.0, 8.0, 0.0,
+    ])
+
+    ws_tle = wb.create_sheet("Final_Results_TLE")
+    ws_tle.append([xlsx_path.name])
+    ws_tle.append([
+        "TKS", "Sec.Obj.", "NORAD ID", "TLE Epoch (UTC)",
+        "Min Distance [km]", "TCA (UTC)", "Radial [km]", "In Track [km]", "Cross Track [km]",
+    ])
+    # Different casing/accent for the same primary + secondary within 5-min bucket -> SP must win
+    ws_tle.append([
+        "TÜRKSAT-3A", "COSMOS 2500", "40001", "23.12.2026 23:00:00",
+        12.0, "25.12.2026 10:00:05", -7.2, 9.6, 0.0,
+    ])
+
+    ws_cfg = wb.create_sheet("Configuration")
+    ws_cfg.append(["Parameter", "Value"])
+    ws_cfg.append([
+        "TÜRKSAT-3A (33056 / 08030B)",
+        "Lon=42.00°E (±0.10°) | HBR=15.0 m",
+    ])
+    wb.save(xlsx_path)
+
+    cat = load_catalog(xlsx_path)
+    assert cat.mode == "conjunction_workbook"
+    assert len(cat.primary_slots) == 1
+    assert cat.primary_slots[0].name == "TÜRKSAT-3A"
+    assert not any("fallback" in w.lower() for w in cat.warnings)
+
+    ankara = ObserverLocation(lat_deg=39.636389, lon_deg=32.804167, elevation_m=1050.0, source="test")
+    tca_utc = float(Time("2026-12-25T10:00:00", scale="utc").jd)
+    slot = cat.primary_slots[0]
+    obs_list = []
+    for k, dt in enumerate((-5.0, 0.0, 5.0)):
+        t_k = tca_utc + dt / 86400.0
+        rk, dk = predict_geo_slot_topocentric_icrs(slot, t_k, ankara, ric_offset_km=(-6.0, 8.0, 0.0))
+        obs_list.append((f"CUR_{k}.fit", t_k, "UTC", 1000.0, 1000.0, rk, dk))
+
+    matched, _ = match_tracks_to_catalog(
+        _make_track_result(obs_list),
+        cat,
+        config=CatalogMatchingConfig(conjunction_match_gate_arcsec=1500.0, prefer_sp_over_tle=True),
+        observer_location=ankara,
+        emit_warnings=False,
+    )
+    trk = matched.tracks[0]
+    assert trk.matched_object is not None
+    assert trk.matched_object.startswith("COSMOS 2500 (SP")
+    assert trk.matched_norad_id == "40001"
+    assert trk.o_c_rms_arcsec == pytest.approx(0.0, abs=0.05)
+
+
+def test_tks_conj_legacy_format_fallback_slots_and_compact_min_distance_header(
+    tmp_path: Path,
+) -> None:
+    """Legacy TKS_Conj (Configuration_SP/TLE, Min Distance[km], TURKSAT-*) uses fallback slots & RIC check."""
+    from astro_processor.catalog_matcher import _find_header_column
+    from astro_processor.config import load_config
+
+    # Direct header check: space-less Min Distance[km] matches canonical candidate
+    assert (
+        _find_header_column(["TKS", "Min Distance[km]", "TCA (UTC)"], ("min distance [km]",))
+        == 1
+    )
+
+    # Verify config.yaml defines the expected 6 fallback TURKSAT GEO slots with 0.1 deg tolerance
+    app_cfg = load_config(env_path=tmp_path / "nonexistent.env")
+    slot_by_name = {s.name: s for s in app_cfg.catalog_matching.default_primary_geo_slots}
+    assert slot_by_name["TURKSAT-3A"].longitude_deg == pytest.approx(42.0)
+    assert slot_by_name["TURKSAT-4A"].longitude_deg == pytest.approx(42.0)
+    assert slot_by_name["TURKSAT-5B"].longitude_deg == pytest.approx(42.0)
+    assert slot_by_name["TURKSAT-6A"].longitude_deg == pytest.approx(42.0)
+    assert slot_by_name["TURKSAT-4B"].longitude_deg == pytest.approx(50.0)
+    assert slot_by_name["TURKSAT-5A"].longitude_deg == pytest.approx(31.0)
+    assert all(s.box_tol_deg == pytest.approx(0.1) for s in slot_by_name.values())
+
+    # Build legacy workbook: Configuration_SP + Configuration_TLE (no Configuration sheet),
+    # space-less "Min Distance[km]" header, and ASCII TURKSAT-* names
+    xlsx_path = tmp_path / "TKS_Conj_legacy_2025.xlsx"
+    wb = openpyxl.Workbook()
+    ws_sp = wb.active
+    ws_sp.title = "Final_Results_SP"
+    ws_sp.append([xlsx_path.name])
+    ws_sp.append([
+        "TKS", "Sec.Obj.", "NORAD ID", "COSPAR ID", "SP Epoch (UTC)",
+        "Min Distance[km]", "TCA (UTC)", "Radial [km]", "In Track [km]", "Cross Track [km]",
+    ])
+    # Row 1: consistent RIC norm = sqrt(6^2 + 8^2 + 0^2) = 10.0 km against TURKSAT-4B (50.0 E)
+    ws_sp.append([
+        "TURKSAT-4B", "INTELSAT 904", "27380", "02007A", "24.12.2026 00:00:00",
+        10.0, "25.12.2026 11:00:00", 6.0, -8.0, 0.0,
+    ])
+    # Row 2: deliberate RIC mismatch (norm=50.0 km vs Min Distance[km]=15.0 km) against TURKSAT-5A (31.0 E)
+    ws_sp.append([
+        "TURKSAT-5A", "BAD_RIC_OBJ", "55555", "20001A", "24.12.2026 00:00:00",
+        15.0, "25.12.2026 11:30:00", 30.0, 40.0, 0.0,
+    ])
+
+    ws_cfg_sp = wb.create_sheet("Configuration_SP")
+    ws_cfg_sp.append(["Parameter", "Value"])
+    ws_cfg_sp.append(["Threshold", "25 km"])
+
+    ws_cfg_tle = wb.create_sheet("Configuration_TLE")
+    ws_cfg_tle.append(["Parameter", "Value"])
+    ws_cfg_tle.append(["Threshold", "25 km"])
+    wb.save(xlsx_path)
+
+    cat = load_catalog(
+        xlsx_path,
+        default_primary_geo_slots=app_cfg.catalog_matching.default_primary_geo_slots,
+    )
+    assert cat.mode == "conjunction_workbook"
+    assert len(cat.primary_slots) == 6
+    assert any("fallback" in w.lower() and "default_primary_geo_slots" in w for w in cat.warnings)
+    assert len(cat.conjunction_events) == 2
+
+    ev_ok = next(e for e in cat.conjunction_events if e.secondary_name == "INTELSAT 904")
+    ev_bad = next(e for e in cat.conjunction_events if e.secondary_name == "BAD_RIC_OBJ")
+    assert ev_ok.min_distance_km == pytest.approx(10.0)
+    assert ev_ok.ric_distance_mismatch is False
+    assert ev_bad.min_distance_km == pytest.approx(15.0)
+    assert ev_bad.ric_distance_mismatch is True
+    assert any("RIC norm" in w and "BAD_RIC_OBJ" in w for w in cat.warnings)
+
+    # Match a track at TURKSAT-4B (50.0 E) + RIC (6, -8, 0) km
+    ankara = ObserverLocation(lat_deg=39.636389, lon_deg=32.804167, elevation_m=1050.0, source="test")
+    tca_utc = float(Time("2026-12-25T11:00:00", scale="utc").jd)
+    slot_4b = PrimaryGeoSlot(name="TURKSAT-4B", norad_id=None, cospar_id=None, longitude_deg=50.0, box_tol_deg=0.1)
+    obs_list = []
+    for k, dt in enumerate((-5.0, 0.0, 5.0)):
+        t_k = tca_utc + dt / 86400.0
+        rk, dk = predict_geo_slot_topocentric_icrs(slot_4b, t_k, ankara, ric_offset_km=(6.0, -8.0, 0.0))
+        obs_list.append((f"LEG_{k}.fit", t_k, "UTC", 1024.0, 1024.0, rk, dk))
+
+    matched, _ = match_tracks_to_catalog(
+        _make_track_result(obs_list),
+        cat,
+        config=app_cfg.catalog_matching,
+        observer_location=ankara,
+        emit_warnings=False,
+    )
+    trk = matched.tracks[0]
+    assert trk.matched_object == "INTELSAT 904 (SP vs TURKSAT-4B)"
+    assert trk.matched_norad_id == "27380"
+    assert trk.o_c_rms_arcsec == pytest.approx(0.0, abs=0.05)
+    assert "slot_box_uncertainty" in trk.quality_flags
+
+    # Explicitly disabling fallback slots leaves primary_slots empty
+    cat_no_fb = load_catalog(xlsx_path, default_primary_geo_slots=())
+    assert cat_no_fb.primary_slots == ()
+    assert len(cat_no_fb.conjunction_events) == 2
+
+
+

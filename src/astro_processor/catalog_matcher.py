@@ -21,11 +21,12 @@ from __future__ import annotations
 import csv
 import math
 import re
+import unicodedata
 import warnings as py_warnings
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -46,7 +47,12 @@ from astropy.time import Time
 from scipy.interpolate import CubicSpline
 from scipy.optimize import linear_sum_assignment
 
-from astro_processor.config import CatalogMatchingConfig, ObserverConfig
+from astro_processor.config import (
+    DEFAULT_PRIMARY_GEO_SLOTS,
+    CatalogMatchingConfig,
+    DefaultGeoSlotConfig,
+    ObserverConfig,
+)
 from astro_processor.fits_io import (
     FitsMetadata,
     jd_to_astropy_time,
@@ -482,14 +488,46 @@ def _parse_timestamp_to_jd_utc(
         return None
 
 
+_TURKISH_ASCII_TRANS = str.maketrans(
+    {
+        "İ": "I",
+        "I": "I",
+        "ı": "i",
+        "Ğ": "G",
+        "ğ": "g",
+        "Ü": "U",
+        "ü": "u",
+        "Ş": "S",
+        "ş": "s",
+        "Ö": "O",
+        "ö": "o",
+        "Ç": "C",
+        "ç": "c",
+    }
+)
+
+
+def _normalize_sat_name(raw: Any) -> str:
+    """Normalize satellite names across Turkish/ASCII letters, case, hyphens, and whitespace."""
+    if raw is None:
+        return ""
+    text = str(raw).strip().translate(_TURKISH_ASCII_TRANS)
+    text = "".join(
+        ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch)
+    )
+    return re.sub(r"[\s\-_]+", "", text.upper())
+
+
 def _normalize_col_name(raw: Any) -> str:
     if raw is None:
         return ""
-    text = str(raw).strip().lower()
-    # Fold Turkish characters so headers match robustly regardless of locale
-    repl = str.maketrans({"ı": "i", "ğ": "g", "ü": "u", "ş": "s", "ö": "o", "ç": "c"})
-    text = text.translate(repl)
-    text = re.sub(r"\s+", " ", text)
+    text = str(raw).strip().translate(_TURKISH_ASCII_TRANS)
+    text = "".join(
+        ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch)
+    ).lower()
+    # Normalize optional spacing before unit brackets/parentheses (e.g. "Min Distance[km]" -> "min distance [km]")
+    text = re.sub(r"\s*([\[\(])", r" \1", text)
+    text = re.sub(r"\s+", " ", text).strip()
     return text
 
 
@@ -523,6 +561,82 @@ def _find_header_column(
     return None
 
 
+def _coerce_default_primary_geo_slots(
+    raw_slots: (
+        Sequence[PrimaryGeoSlot | DefaultGeoSlotConfig | Mapping[str, Any]]
+        | Mapping[str, Any]
+        | None
+    ),
+) -> list[PrimaryGeoSlot]:
+    """Convert configured fallback GEO slot definitions into ``PrimaryGeoSlot`` objects."""
+    if raw_slots is None:
+        raw_slots = DEFAULT_PRIMARY_GEO_SLOTS
+    slots: list[PrimaryGeoSlot] = []
+    if isinstance(raw_slots, Mapping):
+        for sat_name, spec in raw_slots.items():
+            name_str = str(sat_name).strip()
+            if not name_str:
+                continue
+            if isinstance(spec, Mapping):
+                lon_val = _parse_float(spec.get("longitude_deg"))
+                if lon_val is None:
+                    continue
+                tol_val = _parse_float(spec.get("box_tol_deg", 0.1))
+                slots.append(
+                    PrimaryGeoSlot(
+                        name=name_str,
+                        norad_id=None,
+                        cospar_id=None,
+                        longitude_deg=lon_val,
+                        box_tol_deg=tol_val,
+                    )
+                )
+            else:
+                lon_val = _parse_float(spec)
+                if lon_val is not None:
+                    slots.append(
+                        PrimaryGeoSlot(
+                            name=name_str,
+                            norad_id=None,
+                            cospar_id=None,
+                            longitude_deg=lon_val,
+                            box_tol_deg=0.1,
+                        )
+                    )
+        return slots
+
+    for item in raw_slots:
+        if isinstance(item, PrimaryGeoSlot):
+            slots.append(item)
+        elif isinstance(item, DefaultGeoSlotConfig):
+            slots.append(
+                PrimaryGeoSlot(
+                    name=item.name,
+                    norad_id=None,
+                    cospar_id=None,
+                    longitude_deg=float(item.longitude_deg),
+                    box_tol_deg=(
+                        float(item.box_tol_deg) if item.box_tol_deg is not None else None
+                    ),
+                )
+            )
+        elif isinstance(item, Mapping):
+            name_str = str(item.get("name", "")).strip()
+            lon_val = _parse_float(item.get("longitude_deg"))
+            if name_str and lon_val is not None:
+                tol_val = _parse_float(item.get("box_tol_deg", 0.1))
+                slots.append(
+                    PrimaryGeoSlot(
+                        name=name_str,
+                        norad_id=None,
+                        cospar_id=None,
+                        longitude_deg=lon_val,
+                        box_tol_deg=tol_val,
+                    )
+                )
+    return slots
+
+
 def _detect_conjunction_workbook(sheets: dict[str, list[list[Any]]]) -> bool:
     names_lower = {k.strip().lower() for k in sheets}
     if "final_results_sp" in names_lower or "final_results_tle" in names_lower:
@@ -544,6 +658,12 @@ def _detect_conjunction_workbook(sheets: dict[str, list[list[Any]]]) -> bool:
 def _parse_conjunction_sheets(
     path: Path,
     sheets: dict[str, list[list[Any]]],
+    *,
+    default_primary_geo_slots: (
+        Sequence[PrimaryGeoSlot | DefaultGeoSlotConfig | Mapping[str, Any]]
+        | Mapping[str, Any]
+        | None
+    ) = None,
 ) -> LoadedCatalog:
     warnings_list: list[str] = []
     primary_slots: list[PrimaryGeoSlot] = []
@@ -597,7 +717,9 @@ def _parse_conjunction_sheets(
         c_epoch = _find_header_column(
             headers, ("sp epoch (utc)", "tle epoch (utc)", "epoch (utc)", "epoch")
         )
-        c_min_d = _find_header_column(headers, ("min distance [km]", "min distance"))
+        c_min_d = _find_header_column(
+            headers, ("min distance [km]", "min distance[km]", "min distance")
+        )
         c_tca = _find_header_column(headers, ("tca (utc)", "tca"))
         c_rad = _find_header_column(headers, ("radial [km]", "radial"))
         c_in = _find_header_column(headers, ("in track [km]", "in-track", "intrack"))
@@ -673,6 +795,16 @@ def _parse_conjunction_sheets(
 
     _parse_event_sheet("final_results_sp", "SP")
     _parse_event_sheet("final_results_tle", "TLE")
+
+    if not primary_slots and events:
+        fallback_slots = _coerce_default_primary_geo_slots(default_primary_geo_slots)
+        if fallback_slots:
+            primary_slots.extend(fallback_slots)
+            warnings_list.append(
+                "Conjunction workbook contains events without a Configuration primary GEO slot "
+                f"table (e.g. legacy Configuration_SP/Configuration_TLE format); activating "
+                f"{len(fallback_slots)} fallback default_primary_geo_slots."
+            )
 
     return LoadedCatalog(
         path=path,
@@ -997,6 +1129,11 @@ def load_catalog(
     catalog_aberration_mode: str = "astrometric",
     observer_location: ObserverLocation | None = None,
     force_stdlib_xlsx: bool = False,
+    default_primary_geo_slots: (
+        Sequence[PrimaryGeoSlot | DefaultGeoSlotConfig | Mapping[str, Any]]
+        | Mapping[str, Any]
+        | None
+    ) = None,
 ) -> LoadedCatalog:
     """Auto-detect and load either an ephemeris table or a ``TKS_Conj_*.xlsx`` workbook."""
     fpath = Path(path).expanduser().resolve()
@@ -1007,7 +1144,11 @@ def load_catalog(
     if suffix in (".xlsx", ".xlsm"):
         sheets = read_xlsx_sheets(fpath, force_stdlib=force_stdlib_xlsx)
         if _detect_conjunction_workbook(sheets):
-            return _parse_conjunction_sheets(fpath, sheets)
+            return _parse_conjunction_sheets(
+                fpath,
+                sheets,
+                default_primary_geo_slots=default_primary_geo_slots,
+            )
         _validate_ephemeris_frame_and_aberration(catalog_frame, catalog_aberration_mode)
         # Try first sheet containing time + coordinate headers
         collected_warnings: list[str] = []
@@ -1261,7 +1402,7 @@ def _build_conjunction_candidates(
     cfg: CatalogMatchingConfig,
 ) -> list[tuple[str, str | None, PrimaryGeoSlot, ConjunctionEvent | None]]:
     """Build list of ``(display_name, norad_id, primary_slot, optional_event)`` candidates."""
-    slot_map = {s.name.upper(): s for s in catalog.primary_slots}
+    slot_map = {_normalize_sat_name(s.name): s for s in catalog.primary_slots}
     # Always include primary GEO slots themselves
     candidates: list[tuple[str, str | None, PrimaryGeoSlot, ConjunctionEvent | None]] = [
         (s.name, s.norad_id, s, None) for s in catalog.primary_slots
@@ -1273,14 +1414,18 @@ def _build_conjunction_candidates(
         by_key: dict[tuple[str, str, int], ConjunctionEvent] = {}
         for ev in events:
             t_bucket = int(round(ev.tca_jd_utc * 86400.0 / 300.0))
-            key = (ev.primary_name.upper(), ev.norad_id or ev.secondary_name.upper(), t_bucket)
+            key = (
+                _normalize_sat_name(ev.primary_name),
+                ev.norad_id or _normalize_sat_name(ev.secondary_name),
+                t_bucket,
+            )
             existing = by_key.get(key)
             if existing is None or (existing.source_sheet == "TLE" and ev.source_sheet == "SP"):
                 by_key[key] = ev
         events = list(by_key.values())
 
     for ev in events:
-        slot = slot_map.get(ev.primary_name.upper())
+        slot = slot_map.get(_normalize_sat_name(ev.primary_name))
         if slot is None:
             continue
         label = f"{ev.secondary_name} ({ev.source_sheet} vs {ev.primary_name})"
@@ -1317,8 +1462,32 @@ def match_tracks_to_catalog(
             catalog_frame=cfg.catalog_frame,
             catalog_aberration_mode=cfg.catalog_aberration_mode,
             observer_location=observer_location,
+            default_primary_geo_slots=cfg.default_primary_geo_slots,
         )
     )
+
+    if (
+        loaded.mode == "conjunction_workbook"
+        and not loaded.primary_slots
+        and loaded.conjunction_events
+        and cfg.default_primary_geo_slots
+    ):
+        fallback_slots = _coerce_default_primary_geo_slots(cfg.default_primary_geo_slots)
+        if fallback_slots:
+            loaded = replace(
+                loaded,
+                primary_slots=tuple(fallback_slots),
+                warnings=tuple(
+                    dict.fromkeys(
+                        [
+                            *loaded.warnings,
+                            "Conjunction workbook contains events without a Configuration primary GEO slot "
+                            f"table (e.g. legacy Configuration_SP/Configuration_TLE format); activating "
+                            f"{len(fallback_slots)} fallback default_primary_geo_slots.",
+                        ]
+                    )
+                ),
+            )
 
     if loaded.mode == "ephemeris":
         _validate_ephemeris_frame_and_aberration(
@@ -1624,7 +1793,7 @@ def match_tracks_to_catalog(
             for _, _, other_slot, other_ev in candidates:
                 if (
                     other_ev is not None
-                    and other_slot.name.upper() == slot.name.upper()
+                    and _normalize_sat_name(other_slot.name) == _normalize_sat_name(slot.name)
                     and abs(t_ref - other_ev.tca_jd_utc) <= tca_win_days
                 ):
                     p_ra, p_dec = predict_geo_slot_topocentric_icrs(

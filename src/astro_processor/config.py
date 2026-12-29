@@ -154,6 +154,25 @@ class TrackingConfig:
 
 
 @dataclass(frozen=True)
+class DefaultGeoSlotConfig:
+    """Fallback nominal GEO slot definition for legacy TKS_Conj workbooks."""
+
+    name: str
+    longitude_deg: float
+    box_tol_deg: float | None = 0.1
+
+
+DEFAULT_PRIMARY_GEO_SLOTS: tuple[DefaultGeoSlotConfig, ...] = (
+    DefaultGeoSlotConfig("TURKSAT-3A", 42.0, 0.1),
+    DefaultGeoSlotConfig("TURKSAT-4A", 42.0, 0.1),
+    DefaultGeoSlotConfig("TURKSAT-5B", 42.0, 0.1),
+    DefaultGeoSlotConfig("TURKSAT-6A", 42.0, 0.1),
+    DefaultGeoSlotConfig("TURKSAT-4B", 50.0, 0.1),
+    DefaultGeoSlotConfig("TURKSAT-5A", 31.0, 0.1),
+)
+
+
+@dataclass(frozen=True)
 class CatalogMatchingConfig:
     """Parameters for dual-mode ephemeris and conjunction workbook matching."""
 
@@ -167,6 +186,7 @@ class CatalogMatchingConfig:
     catalog_frame: str = "topocentric_icrs"
     catalog_aberration_mode: str = "astrometric"
     prefer_sp_over_tle: bool = True
+    default_primary_geo_slots: tuple[DefaultGeoSlotConfig, ...] = DEFAULT_PRIMARY_GEO_SLOTS
 
 
 @dataclass(frozen=True)
@@ -466,6 +486,52 @@ def load_config(
         if catalog_path_raw is not None and str(catalog_path_raw).strip()
         else None
     )
+    if "default_primary_geo_slots" in catalog_cfg:
+        raw_slots = catalog_cfg.get("default_primary_geo_slots")
+        parsed_slots: list[DefaultGeoSlotConfig] = []
+        if isinstance(raw_slots, dict):
+            for sat_name, spec in raw_slots.items():
+                name_str = str(sat_name).strip()
+                if not name_str:
+                    continue
+                if isinstance(spec, dict):
+                    if "longitude_deg" not in spec:
+                        continue
+                    tol_raw = spec.get("box_tol_deg", 0.1)
+                    parsed_slots.append(
+                        DefaultGeoSlotConfig(
+                            name=name_str,
+                            longitude_deg=float(spec["longitude_deg"]),
+                            box_tol_deg=float(tol_raw) if tol_raw is not None else None,
+                        )
+                    )
+                elif isinstance(spec, (int, float)):
+                    parsed_slots.append(
+                        DefaultGeoSlotConfig(
+                            name=name_str,
+                            longitude_deg=float(spec),
+                            box_tol_deg=0.1,
+                        )
+                    )
+        elif isinstance(raw_slots, list):
+            for item in raw_slots:
+                if not isinstance(item, dict):
+                    continue
+                name_str = str(item.get("name", "")).strip()
+                if not name_str or "longitude_deg" not in item:
+                    continue
+                tol_raw = item.get("box_tol_deg", 0.1)
+                parsed_slots.append(
+                    DefaultGeoSlotConfig(
+                        name=name_str,
+                        longitude_deg=float(item["longitude_deg"]),
+                        box_tol_deg=float(tol_raw) if tol_raw is not None else None,
+                    )
+                )
+        default_primary_geo_slots = tuple(parsed_slots)
+    else:
+        default_primary_geo_slots = DEFAULT_PRIMARY_GEO_SLOTS
+
     catalog_matching = CatalogMatchingConfig(
         catalog_path=catalog_path,
         ephemeris_match_gate_arcsec=float(
@@ -485,6 +551,7 @@ def load_config(
             catalog_cfg.get("catalog_aberration_mode", "astrometric")
         ),
         prefer_sp_over_tle=bool(catalog_cfg.get("prefer_sp_over_tle", True)),
+        default_primary_geo_slots=default_primary_geo_slots,
     )
 
     plotting_backend = _read_env("MPLBACKEND") or plotting_cfg.get("backend", "Agg")

@@ -1316,6 +1316,7 @@ def run_night_pipeline(
             catalog_frame=cfg.catalog_matching.catalog_frame,
             catalog_aberration_mode=cfg.catalog_matching.catalog_aberration_mode,
             observer_location=obs_loc,
+            default_primary_geo_slots=cfg.catalog_matching.default_primary_geo_slots,
         )
         night_warnings.extend(loaded_catalog.warnings)
 

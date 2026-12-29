@@ -146,6 +146,26 @@ catalog_matching:
   catalog_frame: "topocentric_icrs"
   catalog_aberration_mode: "astrometric"
   prefer_sp_over_tle: true
+  # Optional fallback GEO slots used when a legacy TKS_Conj workbook lacks a Configuration slot table
+  default_primary_geo_slots:
+    TURKSAT-3A:
+      longitude_deg: 42.0
+      box_tol_deg: 0.1
+    TURKSAT-4A:
+      longitude_deg: 42.0
+      box_tol_deg: 0.1
+    TURKSAT-5B:
+      longitude_deg: 42.0
+      box_tol_deg: 0.1
+    TURKSAT-6A:
+      longitude_deg: 42.0
+      box_tol_deg: 0.1
+    TURKSAT-4B:
+      longitude_deg: 50.0
+      box_tol_deg: 0.1
+    TURKSAT-5A:
+      longitude_deg: 31.0
+      box_tol_deg: 0.1
 
 fits:
   extensions:
