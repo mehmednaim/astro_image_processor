@@ -2,7 +2,7 @@
 
 A portable Python project designed for processing astronomical `.fit` / `.fits` images on Ubuntu (WSL and data center servers) using `astropy`, `ccdproc`, `numpy`, `scipy`, `sep`, `photutils`, and a local `astrometry.net` (`solve-field`) installation.
 
-> This project is being developed with the assistance of **Gemini** and **Antigravity**.
+> This project is being developed with the assistance of **Gemini**, **Antigravity** and **Claude**.
 
 ## Project Structure
 
