@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import openpyxl
 import pytest
+import astropy.units as u
 from astropy.time import Time
 
 from astro_processor.catalog_matcher import (
+    LoadedCatalog,
     ObserverLocation,
+    _parse_timestamp_to_jd_utc,
+    geo_itrs_to_topocentric_icrs,
+    interpolate_ephemeris_radec,
     PrimaryGeoSlot,
     load_catalog,
     match_tracks_to_catalog,
@@ -22,6 +29,7 @@ from astro_processor.detector import Detection, FrameDetectionResult
 from astro_processor.fits_io import FitsMetadata, TrackingHint, TrackingMode
 from astro_processor.tracker import (
     SIDEREAL_RATE_ARCSEC_PER_SEC,
+    angular_separation_arcsec,
     FrameTrackingInput,
     save_tracks_csv,
     track_frames,
@@ -840,3 +848,143 @@ def test_tks_conj_legacy_format_fallback_slots_and_compact_min_distance_header(
 
 
 
+
+
+def _fmt_dotted(t: Time) -> str:
+    dt = t.utc.datetime
+    return (
+        f"{dt.day:2d}.{dt.month:2d}.{dt.year} "
+        f"{dt.hour:2d}.{dt.minute:2d}.{dt.second:2d}"
+    )
+
+
+def _write_ecef_t3a(path: Path, *, with_velocity: bool = True) -> tuple[Path, Time, float, float]:
+    """Write a slowly drifting GEO ECEF ephemeris (10 min steps); return analytic helpers."""
+    r_km = 42164.0
+    lon0 = math.radians(42.0)
+    omega = 1.0e-5  # rad/s eastward drift in the Earth-fixed frame
+    t0 = Time("2026-06-26T00:00:00", scale="utc")
+    head = [
+        "STATION NAME: ANKARA",
+        "SATELLITE: TURKSAT-3A",
+        "",
+        "TIME                X (m)          Y (m)          Z (m)"
+        + ("      Vx (m/s)    Vy (m/s)    Vz (m/s)" if with_velocity else ""),
+    ]
+    lines = list(head)
+    for k in range(7):
+        dt = 600.0 * k
+        lam = lon0 + omega * dt
+        x, y = r_km * 1e3 * math.cos(lam), r_km * 1e3 * math.sin(lam)
+        row = f"{_fmt_dotted(t0 + dt * u.s)}  {x:.4f} {y:.4f} 0.0000"
+        if with_velocity:
+            vx, vy = -r_km * 1e3 * omega * math.sin(lam), r_km * 1e3 * omega * math.cos(lam)
+            row += f" {vx:.6f} {vy:.6f} 0.0"
+        lines.append(row)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path, t0, r_km, omega
+
+
+def test_ecef_t3a_header_and_dotted_time_parsing(tmp_path: Path) -> None:
+    path, t0, _, _ = _write_ecef_t3a(tmp_path / "ECEF_T3A.txt")
+    cat = load_catalog(path)
+    assert cat.mode == "ephemeris"
+    ser = cat.ephemerides[0]
+    assert ser.object_name == "TURKSAT-3A"
+    assert ser.station_name == "ANKARA"
+    assert ser.is_ecef and ser.ecef_vel_kms is not None
+    assert len(ser.jd_utc) == 7
+    assert ser.jd_utc[0] == pytest.approx(float(t0.utc.jd), abs=1e-9)
+    assert ser.ecef_pos_km[0, 0] == pytest.approx(42164.0 * math.cos(math.radians(42.0)), abs=1e-3)
+
+    # Variable-spacing dotted forms incl. fractional seconds
+    assert _parse_timestamp_to_jd_utc("26. 6.2026  0. 0. 0") == pytest.approx(
+        float(Time("2026-06-26T00:00:00", scale="utc").jd)
+    )
+    assert _parse_timestamp_to_jd_utc(" 5. 7.2026 23.55. 0") == pytest.approx(
+        float(Time("2026-07-05T23:55:00", scale="utc").jd)
+    )
+    assert _parse_timestamp_to_jd_utc(" 5. 7.2026 23.55. 0.5") == pytest.approx(
+        float(Time("2026-07-05T23:55:00.5", scale="utc").jd)
+    )
+
+
+def test_ecef_hermite_light_time_vs_naive_itrs(tmp_path: Path) -> None:
+    path, t0, r_km, omega = _write_ecef_t3a(tmp_path / "ECEF_T3A.txt")
+    ser = load_catalog(path).ephemerides[0]
+    ankara = ObserverLocation(lat_deg=39.636389, lon_deg=32.804167, elevation_m=1050.0, source="test")
+
+    dt = 1500.0  # between 600 s knots
+    t_obs = t0 + dt * u.s
+    lam = math.radians(42.0) + omega * dt
+    pos_exact = np.array([r_km * math.cos(lam), r_km * math.sin(lam), 0.0])
+
+    # Cubic Hermite reproduces analytic ECEF position to < 1 m
+    from astro_processor.catalog_matcher import _ecef_position_at
+
+    assert np.linalg.norm(_ecef_position_at(ser, float(t_obs.utc.jd)) - pos_exact) < 1e-3
+
+    ra, dec = interpolate_ephemeris_radec(
+        ser, float(t_obs.utc.jd), observer_location=ankara, aberration_mode="astrometric"
+    )
+    # Reference: analytic ECEF position at the emission epoch, light-time rotated by the
+    # existing (approved) static-ITRS routine.
+    obs_ecef_km = np.array(
+        [v.to_value(u.km) for v in ankara.to_earth_location().to_geocentric()]
+    )
+    tau = float(np.linalg.norm(pos_exact - obs_ecef_km)) / 299792.458
+    lam_e = lam - omega * tau
+    pos_emit = np.array([r_km * math.cos(lam_e), r_km * math.sin(lam_e), 0.0])
+    ra_lt, dec_lt = geo_itrs_to_topocentric_icrs(
+        pos_emit, float(t_obs.utc.jd), ankara, include_light_time=True
+    )
+    ra_n, dec_n = geo_itrs_to_topocentric_icrs(
+        pos_exact, float(t_obs.utc.jd), ankara, include_light_time=False
+    )
+    assert angular_separation_arcsec(ra, dec, ra_lt, dec_lt) < 0.01
+    naive_sep = angular_separation_arcsec(ra, dec, ra_n, dec_n)
+    assert 1.5 < naive_sep < 2.6  # ~1.9" Earth rotation (+~0.3" sat drift)
+
+
+def _mode2_track_inputs() -> tuple[object, ObserverLocation, PrimaryGeoSlot, float]:
+    ankara = ObserverLocation(lat_deg=39.636389, lon_deg=32.804167, elevation_m=1050.0, source="test")
+    slot = PrimaryGeoSlot(name="TURKSAT-3A", norad_id="33056", cospar_id=None, longitude_deg=42.0)
+    t_ref = float(Time("2026-12-25T10:00:00", scale="utc").jd)
+    obs = []
+    for k in range(6):
+        t_k = t_ref + 10.0 * k / 86400.0
+        ra, dec = predict_geo_slot_topocentric_icrs(slot, t_k, ankara)
+        # long stationary track sits 30" off the nominal slot
+        obs.append((f"LONG_{k}.fit", t_k, "UTC", 1024.0, 1024.0, ra, dec + 30.0 / 3600.0))
+    return _make_track_result(obs), ankara, slot, t_ref
+
+
+def test_mode2_prefers_long_stationary_track_over_short_drifting(tmp_path: Path) -> None:
+    base, ankara, slot, _ = _mode2_track_inputs()
+    long_trk = base.tracks[0]
+    long_trk = replace(long_trk, kinematic_class="geo_stationary_like", gap_count=0)
+    # Short 2-point drifting track that fits the nominal slot *better* (zero O-C)
+    short_pts = []
+    for pt in long_trk.points[:2]:
+        ra, dec = predict_geo_slot_topocentric_icrs(slot, pt.jd_utc, ankara)
+        short_pts.append(replace(pt, ra_deg=ra, dec_deg=dec))
+    short_trk = replace(
+        long_trk,
+        track_id="TRK_SHORT",
+        points=tuple(short_pts),
+        kinematic_class="geo_drifting",
+        gap_count=1,
+    )
+    result = replace(base, tracks=(short_trk, long_trk))
+    catalog = LoadedCatalog(path=tmp_path / "x.xlsx", mode="conjunction_workbook", primary_slots=(slot,))
+    matched, preds = match_tracks_to_catalog(
+        result,
+        catalog,
+        config=CatalogMatchingConfig(conjunction_match_gate_arcsec=1500.0),
+        observer_location=ankara,
+        emit_warnings=False,
+    )
+    by_id = {t.track_id: t for t in matched.tracks}
+    assert by_id[long_trk.track_id].matched_object == "TURKSAT-3A"
+    assert by_id["TRK_SHORT"].matched_object is None
+    assert by_id[long_trk.track_id].o_c_rms_arcsec == pytest.approx(30.0, abs=0.5)

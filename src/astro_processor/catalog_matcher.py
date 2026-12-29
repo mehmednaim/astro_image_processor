@@ -27,7 +27,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -44,7 +44,7 @@ from astropy.coordinates import (
     get_body_barycentric_posvel,
 )
 from astropy.time import Time
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import CubicHermiteSpline, CubicSpline
 from scipy.optimize import linear_sum_assignment
 
 from astro_processor.config import (
@@ -136,6 +136,16 @@ class EphemerisSeries:
     unit_vecs: np.ndarray  # shape (N, 3), unit vectors in ICRS/GCRS
     norad_id: str | None = None
     coord_frame: str = "icrs"
+    # Optional Cartesian ECEF (ITRS) samples (km, km/s); when present, ``unit_vecs`` is
+    # only a placeholder and predictions use light-time-corrected ITRS->GCRS transforms.
+    ecef_pos_km: np.ndarray | None = None
+    ecef_vel_kms: np.ndarray | None = None
+    station_name: str | None = None
+    _interp_cache: dict = field(default_factory=dict, compare=False, repr=False)
+
+    @property
+    def is_ecef(self) -> bool:
+        return self.ecef_pos_km is not None
 
     @property
     def t_min_jd(self) -> float:
@@ -424,6 +434,26 @@ def _parse_float(value: Any) -> float | None:
         return None
 
 
+_DOTTED_TIME_RE = re.compile(
+    r"^\s*(?P<d>\d{1,2})\.\s*(?P<mo>\d{1,2})\.\s*(?P<y>\d{4})\s+"
+    r"(?P<h>\d{1,2})\.\s*(?P<mi>\d{1,2})\.\s*(?P<s>\d{1,2}(?:\.\d*)?)\s*$"
+)
+
+
+def _dotted_time_to_iso(text: str) -> str | None:
+    """Convert fixed-width ``D. M.YYYY H.M.S[.fff]`` text to an ISO-8601 string."""
+    m = _DOTTED_TIME_RE.match(text)
+    if m is None:
+        return None
+    sec = m.group("s")
+    sec_int, _, frac = sec.partition(".")
+    iso = (
+        f"{int(m.group('y')):04d}-{int(m.group('mo')):02d}-{int(m.group('d')):02d}"
+        f"T{int(m.group('h')):02d}:{int(m.group('mi')):02d}:{int(sec_int):02d}"
+    )
+    return iso + ("." + frac if frac else "")
+
+
 def _parse_timestamp_to_jd_utc(
     value: Any,
     *,
@@ -464,6 +494,14 @@ def _parse_timestamp_to_jd_utc(
     text = str(value).strip()
     if not text:
         return None
+
+    dotted_iso = _dotted_time_to_iso(text)
+    if dotted_iso is not None:
+        try:
+            t = timesys_to_astropy_time(dotted_iso, timesys)
+            return float((t + time_offset_s * u.s).utc.jd)
+        except Exception:
+            return None
 
     # Handle European DD.MM.YYYY HH:MM:SS(.fff) seen in TKS_Conj_*.xlsx
     for fmt in (
@@ -1102,6 +1140,132 @@ def _parse_ephemeris_rows(
     )
 
 
+_ECEF_COL_RE = re.compile(
+    r"\b(?P<name>[XYZ]|V[XYZ])\s*\(\s*(?P<unit>k?m(?:\s*/\s*s)?)\s*\)", re.IGNORECASE
+)
+_ECEF_LEAD_TIME_RE = re.compile(
+    r"^\s*(?:"
+    r"\d{1,2}\.\s*\d{1,2}\.\s*\d{4}\s+\d{1,2}\.\s*\d{1,2}\.\s*\d{1,2}(?:\.\d*)?"
+    r"|\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d*)?)?)?Z?"
+    r"|\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d*)?"
+    r")"
+)
+
+
+def _looks_like_ecef_ephemeris(text: str) -> bool:
+    for ln in text.splitlines()[:60]:
+        if re.search(r"\btime\b", ln, re.IGNORECASE):
+            names = {m.group("name").upper() for m in _ECEF_COL_RE.finditer(ln)}
+            if {"X", "Y", "Z"} <= names:
+                return True
+    return False
+
+
+def _parse_ecef_ephemeris_text(
+    path: Path,
+    text: str,
+    *,
+    catalog_timesys: str = "UTC",
+    catalog_time_offset_s: float = 0.0,
+) -> LoadedCatalog:
+    """Parse a Cartesian ECEF (ITRS) ephemeris text file (``TIME X Y Z [Vx Vy Vz]``)."""
+    warnings_list: list[str] = []
+    station: str | None = None
+    sat_name: str | None = None
+    columns: list[tuple[str, str]] | None = None
+    times: list[float] = []
+    rows_num: list[list[float]] = []
+    for raw in text.splitlines():
+        line = raw.strip().lstrip("#").strip()
+        if not line:
+            continue
+        if columns is None:
+            m_st = re.match(r"STATION\s*NAME\s*:\s*(.*)$", line, re.IGNORECASE)
+            if m_st:
+                station = m_st.group(1).strip() or None
+                continue
+            m_sat = re.match(r"SATELLITE\s*:\s*(.*)$", line, re.IGNORECASE)
+            if m_sat:
+                sat_name = m_sat.group(1).strip() or None
+                continue
+            if re.search(r"\btime\b", line, re.IGNORECASE):
+                cols = [
+                    (m.group("name").upper(), re.sub(r"\s+", "", m.group("unit").lower()))
+                    for m in _ECEF_COL_RE.finditer(line)
+                ]
+                if {"X", "Y", "Z"} <= {c[0] for c in cols}:
+                    columns = cols
+            continue
+        if raw.lstrip().startswith("#"):
+            continue
+        m_t = _ECEF_LEAD_TIME_RE.match(raw)
+        if m_t is None:
+            continue
+        t_txt = m_t.group(0).strip()
+        jd = _parse_timestamp_to_jd_utc(
+            t_txt,
+            timesys=catalog_timesys,
+            time_offset_s=catalog_time_offset_s,
+            warnings_out=warnings_list,
+        )
+        if jd is None:
+            continue
+        vals = [_parse_float(tok) for tok in re.split(r"[\s,;]+", raw[m_t.end():].strip()) if tok]
+        if len(vals) < len(columns) or any(v is None for v in vals[: len(columns)]):
+            continue
+        times.append(jd)
+        rows_num.append([float(v) for v in vals[: len(columns)]])  # type: ignore[arg-type]
+
+    if columns is None or not times:
+        return LoadedCatalog(
+            path=path,
+            mode="ephemeris",
+            warnings=(f"Could not parse ECEF ephemeris rows in {path.name}.",),
+        )
+
+    arr = np.asarray(rows_num, dtype=np.float64)
+    idx = {name: i for i, (name, _) in enumerate(columns)}
+    unit_of = dict(columns)
+
+    def _pick(names: tuple[str, ...], scale_m: float, scale_km: float) -> np.ndarray:
+        out = np.empty((len(arr), 3), dtype=np.float64)
+        for k, nm in enumerate(names):
+            out[:, k] = arr[:, idx[nm]] * (scale_m if unit_of[nm].startswith("m") and "k" not in unit_of[nm] else scale_km)
+        return out
+
+    pos_km = _pick(("X", "Y", "Z"), 1e-3, 1.0)
+    vel_kms: np.ndarray | None = None
+    if {"VX", "VY", "VZ"} <= set(idx):
+        vel_kms = _pick(("VX", "VY", "VZ"), 1e-3, 1.0)
+
+    order = np.argsort(times, kind="stable")
+    t_arr = np.asarray(times, dtype=np.float64)[order]
+    pos_km = pos_km[order]
+    if vel_kms is not None:
+        vel_kms = vel_kms[order]
+    keep = np.concatenate(([True], np.diff(t_arr) > 1e-10))
+    t_arr, pos_km = t_arr[keep], pos_km[keep]
+    if vel_kms is not None:
+        vel_kms = vel_kms[keep]
+
+    norms = np.linalg.norm(pos_km, axis=1)
+    series = EphemerisSeries(
+        object_name=sat_name or path.stem,
+        jd_utc=t_arr,
+        unit_vecs=pos_km / np.maximum(norms, 1e-15)[:, None],  # geocentric placeholder
+        coord_frame="icrs",
+        ecef_pos_km=pos_km,
+        ecef_vel_kms=vel_kms,
+        station_name=station,
+    )
+    return LoadedCatalog(
+        path=path,
+        mode="ephemeris",
+        ephemerides=(series,),
+        warnings=tuple(dict.fromkeys(warnings_list)),
+    )
+
+
 def _read_delimited_rows(path: Path) -> list[list[Any]]:
     text = path.read_text(encoding="utf-8-sig", errors="replace")
     lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
@@ -1178,6 +1342,16 @@ def load_catalog(
             ),
         )
 
+    raw_text = fpath.read_text(encoding="utf-8-sig", errors="replace")
+    if _looks_like_ecef_ephemeris(raw_text):
+        _validate_ephemeris_frame_and_aberration(catalog_frame, catalog_aberration_mode)
+        return _parse_ecef_ephemeris_text(
+            fpath,
+            raw_text,
+            catalog_timesys=catalog_timesys,
+            catalog_time_offset_s=catalog_time_offset_s,
+        )
+
     rows = _read_delimited_rows(fpath)
     return _parse_ephemeris_rows(
         fpath,
@@ -1215,8 +1389,22 @@ def interpolate_ephemeris_radec(
     jd_obs_utc: float,
     *,
     max_extrapolation_s: float = 120.0,
+    observer_location: ObserverLocation | None = None,
+    aberration_mode: str = "astrometric",
 ) -> tuple[float, float] | None:
-    """Interpolate (or narrowly extrapolate) an ``EphemerisSeries`` on ``S^2`` at ``jd_obs_utc``."""
+    """Interpolate (or narrowly extrapolate) an ``EphemerisSeries`` on ``S^2`` at ``jd_obs_utc``.
+
+    ECEF series are interpolated in ITRS (cubic Hermite with velocities, else cubic spline)
+    and converted with the light-time loop in :func:`ecef_series_to_topocentric_icrs`.
+    """
+    if series.is_ecef:
+        return _interpolate_ecef_radec(
+            series,
+            jd_obs_utc,
+            max_extrapolation_s=max_extrapolation_s,
+            observer_location=observer_location,
+            aberration_mode=aberration_mode,
+        )
     ts = series.jd_utc
     uv = series.unit_vecs
     n = len(ts)
@@ -1315,7 +1503,16 @@ def geo_itrs_to_topocentric_icrs(
 
     topo_vec = sat_gcrs - obs_xyz
     u_geom = topo_vec / max(float(np.linalg.norm(topo_vec)), 1e-15)
+    return _geom_dir_to_radec(u_geom, obstime, obs_vel, aberr_norm)
 
+
+def _geom_dir_to_radec(
+    u_geom: np.ndarray,
+    obstime: Time,
+    obs_vel: Any,
+    aberr_norm: str,
+) -> tuple[float, float]:
+    """Apply the approved aberration mode to a light-time-retarded GCRS unit direction."""
     if aberr_norm == "geometric":
         return unit_vec_to_radec(u_geom)
     if aberr_norm == "apparent":
@@ -1328,6 +1525,93 @@ def geo_itrs_to_topocentric_icrs(
     v_earth_kms = earth_vel.xyz.to_value(u.km / u.s)
     u_astro = _apply_relativistic_aberration(u_geom, -v_earth_kms / _C_KM_PER_S)
     return unit_vec_to_radec(u_astro)
+
+
+def _ecef_position_at(series: EphemerisSeries, jd_utc: float) -> np.ndarray:
+    """Interpolate ECEF position (km) at ``jd_utc``: cubic Hermite if velocities exist."""
+    cache = series._interp_cache
+    interp = cache.get("pos")
+    t0 = float(series.jd_utc[0])
+    if interp is None:
+        t_s = (series.jd_utc - t0) * 86400.0
+        pos = series.ecef_pos_km
+        if len(t_s) == 1:
+            interp = lambda _t, p=pos[0]: p  # noqa: E731
+        elif series.ecef_vel_kms is not None:
+            hs = CubicHermiteSpline(t_s, pos, series.ecef_vel_kms, axis=0)
+            interp = hs
+        elif len(t_s) >= 3:
+            interp = CubicSpline(t_s, pos, axis=0, bc_type="not-a-knot")
+        else:
+            interp = lambda t, ts=t_s, p=pos: p[0] + (p[1] - p[0]) * (t - ts[0]) / (ts[1] - ts[0])  # noqa: E731
+        cache["pos"] = interp
+    return np.asarray(interp((jd_utc - t0) * 86400.0), dtype=np.float64)
+
+
+def ecef_series_to_topocentric_icrs(
+    series: EphemerisSeries,
+    jd_obs_utc: float,
+    observer_location: ObserverLocation,
+    *,
+    aberration_mode: str = "astrometric",
+) -> tuple[float, float]:
+    """Topocentric ICRS ``(ra, dec)`` from an ECEF ephemeris using a 2-iteration light-time loop.
+
+    The observer is placed in GCRS at ``t_obs``; the satellite is interpolated in ECEF at
+    ``t_emit = t_obs - tau``, rotated ITRS->GCRS with ``obstime=t_emit`` on both frames, and
+    ``tau = |r_sat_gcrs(t_emit) - r_obs_gcrs(t_obs)| / c`` is refined. The final direction goes
+    through the approved aberration path (``-v_earth_BCRS / c`` for astrometric mode).
+    """
+    aberr_norm = (aberration_mode or "").strip().lower()
+    if aberr_norm not in _SUPPORTED_ABERRATION_MODES:
+        raise ValueError(
+            f"Unsupported aberration_mode={aberration_mode!r}: "
+            "expected 'astrometric', 'apparent', or 'geometric'."
+        )
+    obstime = Time(jd_obs_utc, format="jd", scale="utc")
+    obs_gcrs, obs_vel = observer_location.to_earth_location().get_gcrs_posvel(obstime)
+    obs_xyz = obs_gcrs.xyz.to_value(u.km)
+
+    tau_s = 0.0
+    sat_gcrs = obs_xyz
+    for _ in range(2):
+        t_emit = obstime - tau_s * u.s
+        jd_emit = float(t_emit.utc.jd)
+        p_km = _ecef_position_at(series, jd_emit)
+        cart = CartesianRepresentation(
+            x=float(p_km[0]) * u.km, y=float(p_km[1]) * u.km, z=float(p_km[2]) * u.km
+        )
+        sat_gcrs = (
+            ITRS(cart, obstime=t_emit)
+            .transform_to(GCRS(obstime=t_emit))
+            .cartesian.xyz.to_value(u.km)
+        )
+        tau_s = float(np.linalg.norm(sat_gcrs - obs_xyz)) / _C_KM_PER_S
+
+    topo_vec = sat_gcrs - obs_xyz
+    u_geom = topo_vec / max(float(np.linalg.norm(topo_vec)), 1e-15)
+    return _geom_dir_to_radec(u_geom, obstime, obs_vel, aberr_norm)
+
+
+def _interpolate_ecef_radec(
+    series: EphemerisSeries,
+    jd_obs_utc: float,
+    *,
+    max_extrapolation_s: float,
+    observer_location: ObserverLocation | None,
+    aberration_mode: str,
+) -> tuple[float, float] | None:
+    ts = series.jd_utc
+    if len(ts) == 0:
+        return None
+    # Account for the ~0.13 s light-time when bounding the emission-time window.
+    extrap_days = max(0.0, float(max_extrapolation_s)) / 86400.0
+    if jd_obs_utc < ts[0] - extrap_days or jd_obs_utc > ts[-1] + extrap_days + 1.0 / 86400.0:
+        return None
+    loc = observer_location or resolve_observer_location()
+    return ecef_series_to_topocentric_icrs(
+        series, jd_obs_utc, loc, aberration_mode=aberration_mode
+    )
 
 
 def predict_geo_slot_topocentric_icrs(
@@ -1540,6 +1824,8 @@ def match_tracks_to_catalog(
                             series,
                             t_utc,
                             max_extrapolation_s=cfg.max_extrapolation_s,
+                            observer_location=observer_location,
+                            aberration_mode=cfg.catalog_aberration_mode,
                         )
                         if t_utc is not None
                         else None
@@ -1628,6 +1914,23 @@ def match_tracks_to_catalog(
     neg_ric_rms_by_pair: dict[tuple[int, int], float] = {}
     pos_ric_rms_by_pair: dict[tuple[int, int], float] = {}
 
+    # Per-track assignment penalty (added to the LSA cost only, never to reported O-C RMS):
+    # stationary-like, long, gap-free tracks win contested candidates over short drifting ones.
+    max_pts = max((len(t.points) for t in tracks), default=1) or 1
+    track_penalty: list[float] = []
+    for trk in tracks:
+        n_pts = len(trk.points)
+        shortfall = 1.0 - min(1.0, n_pts / max_pts)
+        gap_frac = trk.gap_count / max(1, n_pts + trk.gap_count)
+        track_penalty.append(
+            gate
+            * (
+                (0.0 if trk.kinematic_class == "geo_stationary_like" else 1.0)
+                + 0.5 * shortfall
+                + 0.25 * gap_frac
+            )
+        )
+
     for ti, trk in enumerate(tracks):
         for ci, (label, norad_id, slot, ev) in enumerate(candidates):
             preds: list[tuple[float, float] | None] = []
@@ -1677,7 +1980,7 @@ def match_tracks_to_catalog(
                 if rms_neg is not None:
                     neg_ric_rms_by_pair[(ti, ci)] = rms_neg
             if rms is not None and rms <= gate:
-                cost[ti, ci] = rms
+                cost[ti, ci] = rms + track_penalty[ti]
                 cand_meta[(ti, ci)] = (slot, ev, rms)
                 cache[(ti, ci)] = TrackPrediction(
                     track_id=trk.track_id,
